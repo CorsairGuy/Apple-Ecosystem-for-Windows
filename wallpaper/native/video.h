@@ -61,6 +61,10 @@ void video_clear_eos(Video *v);
  * expose instead of leaving a stale or torn picture on screen. */
 void video_redraw(Video *v);
 
+/* One diagnostic line: what the pipeline clock, the queue probe and the
+ * element state report right now. */
+void video_stats(const Video *v, char *out, int cap);
+
 /* Last GStreamer error, empty when none. */
 const char *video_error(Video *v);
 /* Restart the active file from 0 after EOS (live wallpaper loop). */

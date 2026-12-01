@@ -50,6 +50,7 @@ extern "C" {
     pub fn video_pump(video: *mut VideoOpaque) -> c_int;
     pub fn video_clear_eos(video: *mut VideoOpaque);
     pub fn video_error(video: *const VideoOpaque) -> *const c_char;
+    pub fn video_stats(video: *const VideoOpaque, out: *mut c_char, cap: c_int);
     pub fn video_set_loop(video: *mut VideoOpaque, looping: c_int);
     pub fn video_redraw(video: *mut VideoOpaque);
     pub fn video_state(video: *const VideoOpaque) -> c_int;
@@ -226,6 +227,15 @@ impl Video {
             .to_string_lossy()
             .into_owned();
         text
+    }
+
+    /// The pipeline clock, the queue probe and the element state on one line.
+    pub fn stats(&self) -> String {
+        let mut buffer = [0i8; 256];
+        unsafe { video_stats(self.raw, buffer.as_mut_ptr(), buffer.len() as c_int) };
+        unsafe { CStr::from_ptr(buffer.as_ptr()) }
+            .to_string_lossy()
+            .into_owned()
     }
 
     /// `0` NULL, `1` READY, `2` PAUSED, `3` PLAYING; `-1` without a pipeline.

@@ -479,6 +479,31 @@ int video_pump(Video *v) {
   return eos;
 }
 
+void video_stats(const Video *v, char *out, int cap) {
+  if (!out || cap <= 0) return;
+  out[0] = '\0';
+  if (!v) return;
+  int active = v->active;
+  double probe = video_slot_frame_ms(v, active);
+  gint64 position = -1;
+  gboolean query_ok =
+      v->pipeline &&
+      gst_element_query_position(v->pipeline, GST_FORMAT_TIME, &position);
+  gint64 duration = -1;
+  gboolean duration_ok =
+      v->pipeline &&
+      gst_element_query_duration(v->pipeline, GST_FORMAT_TIME, &duration);
+  snprintf(out, cap,
+           "active=%d probe=%.1f query=%d pos=%.1f duration_ok=%d duration="
+           "%.1f state=%d pad=%p",
+           active, probe, query_ok ? 1 : 0,
+           position > 0 ? (double)position / GST_MSECOND : -1.0,
+           duration_ok ? 1 : 0,
+           duration > 0 ? (double)duration / GST_MSECOND : -1.0,
+           v->pipeline ? (int)GST_STATE(v->pipeline) : -1,
+           (void *)v->slots[active].probe_pad);
+}
+
 const char *video_error(Video *v) { return v ? v->error : ""; }
 
 /* 0 NULL, 1 READY, 2 PAUSED, 3 PLAYING; negative when there is no pipeline.

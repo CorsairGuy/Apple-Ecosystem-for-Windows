@@ -985,6 +985,9 @@ fn run(
 
     let mut prefetched_at = Instant::now() - std::time::Duration::from_secs(10);
     let mut frame_at = Instant::now() - std::time::Duration::from_secs(10);
+    // `APPLE_WALLPAPER_DEBUG=1` reports the media clock outside the saver too,
+    // which is what tells a fast clip apart from a fast deceleration ramp.
+    let debug_frames = std::env::var_os("APPLE_WALLPAPER_DEBUG").is_some();
     let mut host = match Host::new(&config, monitors) {
         Ok(host) => host,
         Err(error) => {
@@ -1056,7 +1059,7 @@ fn run(
         let snapshot = engine.status(&state);
         // A slow line makes "the clip runs too fast" and "the clip stalls" look
         // alike; the saver writes the media clock next to the wall clock.
-        if snapshot.saver_active && frame_at.elapsed().as_secs() >= 5 {
+        if (snapshot.saver_active || debug_frames) && frame_at.elapsed().as_secs() >= 5 {
             frame_at = Instant::now();
             if let Some(file) = log_file.as_mut() {
                 use std::io::Write;
@@ -1065,6 +1068,11 @@ fn run(
                     "FRAME ms={:.1} duration={:.1} rate={:.3}",
                     snapshot.position_ms, state.duration_ms, snapshot.rate
                 );
+                for surface in &host.surfaces {
+                    if let Some(video) = surface.video.as_ref() {
+                        let _ = writeln!(file, "VIDEO {}", video.stats());
+                    }
+                }
             }
         }
         host.publish_saver(snapshot.saver_active);
