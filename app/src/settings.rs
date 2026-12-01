@@ -152,6 +152,9 @@ struct Ui {
     catalog: String,
     idle: String,
     airplay_on: bool,
+    /// Video wallpaper: the clip keeps playing on the desktop. Off, the
+    /// wallpaper is a still and only the saver plays the video.
+    live: bool,
     primary_only: bool,
     offline: bool,
     status: String,
@@ -291,6 +294,7 @@ unsafe extern "system" fn settings_proc(
                 catalog: config.catalog.clone(),
                 idle: format!("{}", config.idle_seconds),
                 airplay_on: config.airplay_enabled,
+                live: config.mode == "live",
                 primary_only: config.primary_only,
                 offline: config.offline,
                 status: current_status(),
@@ -622,6 +626,7 @@ fn clicked(hwnd: HWND, x: i32, y: i32) {
                     Switch::AirPlay => state.airplay_on = !state.airplay_on,
                     Switch::Primary => state.primary_only = !state.primary_only,
                     Switch::Offline => state.offline = !state.offline,
+                    Switch::Live => state.live = !state.live,
                 }
                 drop(guard);
                 unsafe {
@@ -655,7 +660,14 @@ fn apply(hwnd: HWND) {
     let config = Config {
         item: state.item.trim().to_string(),
         saver_item: current.saver_item.clone(),
-        mode: current.mode.clone(),
+        mode: if state.live {
+            "live".to_string()
+        } else {
+            // Without the switch the wallpaper keeps its own picture and only
+            // the saver plays the clip; a static wallpaper never has a clip
+            // prepared for the saver and would postpone it.
+            "saver".to_string()
+        },
         idle_seconds: state.idle.parse().unwrap_or(current.idle_seconds),
         catalog: state.catalog.trim().to_string(),
         day_manifest: current.day_manifest.clone(),
@@ -697,6 +709,7 @@ enum Switch {
     AirPlay,
     Primary,
     Offline,
+    Live,
 }
 
 #[derive(Clone, Copy)]
@@ -734,20 +747,27 @@ fn elements(hwnd: HWND) -> Vec<Element> {
             (Kind::Switch(Switch::Primary), "Только основной монитор", "", false),
         ],
         Section::Wallpaper => vec![
+            (Kind::Switch(Switch::Live), "Видео на рабочем столе", "", false),
             (Kind::Switch(Switch::Primary), "Только основной монитор", "", false),
             (Kind::Switch(Switch::Offline), "Автономно, без сети", "", false),
         ],
     };
-    let (airplay_on, primary, offline) = {
+    let (airplay_on, primary, offline, live) = {
         let guard = ui().lock().expect("ui lock");
         let state = guard.as_ref().expect("ui");
-        (state.airplay_on, state.primary_only, state.offline)
+        (
+            state.airplay_on,
+            state.primary_only,
+            state.offline,
+            state.live,
+        )
     };
     for (kind, label, _value, on) in rows.iter() {
         let switch_on = match kind {
             Kind::Switch(Switch::AirPlay) => airplay_on,
             Kind::Switch(Switch::Primary) => primary,
             Kind::Switch(Switch::Offline) => offline,
+            Kind::Switch(Switch::Live) => live,
             _ => *on,
         };
         out.push(Element {

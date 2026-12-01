@@ -42,6 +42,7 @@ extern "C" {
     pub fn video_play(video: *mut VideoOpaque) -> c_int;
     pub fn video_pause(video: *mut VideoOpaque) -> c_int;
     pub fn video_set_rate(video: *mut VideoOpaque, rate: c_double) -> c_int;
+    pub fn video_step(video: *mut VideoOpaque, frames: c_int) -> c_int;
     pub fn video_seek_ms(video: *mut VideoOpaque, ms: c_double) -> c_int;
     pub fn video_frame_ms(video: *const VideoOpaque) -> c_double;
     pub fn video_duration_ms(video: *const VideoOpaque) -> c_double;
@@ -182,6 +183,11 @@ impl Video {
 
     pub fn set_rate(&mut self, rate: f64) {
         unsafe { video_set_rate(self.raw, rate) };
+    }
+
+    /// Paints the next decoded frame while the pipeline is paused.
+    pub fn step(&mut self, frames: u32) {
+        unsafe { video_step(self.raw, frames as c_int) };
     }
 
     pub fn seek_ms(&mut self, ms: f64) {

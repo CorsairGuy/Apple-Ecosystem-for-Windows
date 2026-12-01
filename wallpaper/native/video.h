@@ -38,6 +38,9 @@ int video_pause(Video *v);
 /* Rate 0 pauses. Rates other than 1 are applied with an instant rate seek,
  * which is how the saver decelerates instead of stepping frames. */
 int video_set_rate(Video *v, double rate);
+/* Presents `frames` decoded frames on a paused pipeline: the saver's slow
+ * motion and its stop on the last painted frame are built from this. */
+int video_step(Video *v, int frames);
 int video_seek_ms(Video *v, double ms);
 
 /* The slot the wallpaper is playing. */

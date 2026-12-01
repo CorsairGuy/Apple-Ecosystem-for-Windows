@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use wallpaper_core::control::ControlCommand;
 use wallpaper_core::engine::{Command, Engine, EngineConfig, Event, HostState, Layer, SAVER_EASE_MS};
+use wallpaper_core::session::Mode;
 use wallpaper_core::monitor::MonitorRect;
 use wallpaper_core::status::EngineStatus;
 
@@ -218,92 +219,117 @@ enum SurfaceKind {
     Still,
 }
 
-/// Frame holding. The pipeline cannot re-time itself: an instant-rate seek
-/// stops it from presenting frames, which looked like a hang and made the clip
-/// jump to a later keyframe. A slower pace is produced instead by pausing the
-/// pipeline for part of every window. While it is paused the sink keeps the
-/// last frame on screen, and playback continues from that same frame, so the
-/// picture never jumps and the speed cannot follow the refresh rate.
+/// What the surface should do with the pipeline right now.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pace {
+    /// Play at the pipeline's own 1.0 speed.
+    Play,
+    /// Keep the last painted frame on screen.
+    Still,
+    /// Present one more decoded frame now.
+    Advance,
+}
+
+/// Smooth motion for the saver transition.
+///
+/// The pipeline cannot re-time itself: an instant-rate seek stops it from
+/// presenting frames, which looked like a hang and made the clip jump to a
+/// later keyframe. Slow motion is built from whole frames instead: the
+/// pipeline stays paused, and one frame at a time is painted on a cadence that
+/// follows the eased speed. Pausing for a slice of every window (the previous
+/// approach) produced uneven steps, and its ease always ran towards full speed,
+/// so leaving the saver ended in an abrupt pause.
 ///
 /// The ease belongs to the host, not to the core: the saver layer changes
 /// instantly and the picture settles on the layer that is already visible.
-struct Throttle {
+struct Ease {
     rate: f64,
-    held: bool,
+    target: f64,
     ease: Option<(Instant, f64)>,
-    paused: bool,
     cycle_start: Instant,
 }
 
-const THROTTLE_WINDOW_MS: f64 = 120.0;
-const THROTTLE_MIN_PLAY_MS: f64 = 12.0;
+/// Decoded frames per second of the clips, used to space single-frame steps.
+const STEP_FPS: f64 = 30.0;
 
-impl Throttle {
-    fn new() -> Throttle {
-        Throttle {
+impl Ease {
+    fn new() -> Ease {
+        Ease {
             rate: 1.0,
-            held: false,
+            target: 1.0,
             ease: None,
-            paused: false,
             cycle_start: Instant::now(),
         }
     }
 
-    /// Start an ease from `from` (0.0 still, 1.0 full speed) to the other end.
-    fn ease_from(&mut self, from: f64) {
-        if self.held {
+    /// Ease from the current speed towards `target` (0.0 still, 1.0 full).
+    fn ease_to(&mut self, target: f64) {
+        if (self.rate - target).abs() < 0.002 {
+            self.rate = target;
+            self.ease = None;
             return;
         }
-        self.rate = from;
-        self.ease = Some((Instant::now(), from));
+        self.ease = Some((Instant::now(), self.rate));
+        self.target = target;
+    }
+
+    /// Start the step interval now, so the frame painted at a layer change is
+    /// not immediately followed by another step.
+    fn prime(&mut self) {
+        self.cycle_start = Instant::now();
     }
 
     fn play(&mut self) {
-        self.held = false;
         self.ease = None;
         self.rate = 1.0;
+        self.target = 1.0;
+    }
+
+    /// The core asked for playback. A ramp towards full speed that a layer
+    /// change just started is kept; only a plain start jumps to 1.0.
+    fn resume(&mut self) {
+        if self.ease.is_some() && self.target >= 0.99 {
+            return;
+        }
+        self.play();
     }
 
     fn hold(&mut self) {
-        self.held = true;
         self.ease = None;
         self.rate = 0.0;
+        self.target = 0.0;
     }
 
-    /// `Some(true)` to play, `Some(false)` to pause, `None` when nothing
-    /// changes. The duty cycle is `rate` of every window spent playing.
-    fn step(&mut self, now: Instant) -> Option<bool> {
+    /// The action for this moment. Full speed plays the pipeline; slower
+    /// speeds pause it and step one frame per interval, so the picture moves
+    /// evenly instead of in duty-cycle bursts.
+    fn step(&mut self, now: Instant) -> Pace {
         if let Some((start, from)) = self.ease {
             let t = (now.saturating_duration_since(start).as_secs_f64() * 1000.0
                 / SAVER_EASE_MS)
                 .clamp(0.0, 1.0);
             let eased = t * t * (3.0 - 2.0 * t);
-            self.rate = from + (1.0 - from) * eased;
+            self.rate = from + (self.target - from) * eased;
             if t >= 1.0 {
                 self.ease = None;
+                self.rate = self.target;
             }
         }
-        let rate = if self.held { 0.0 } else { self.rate };
-        let want_play = if rate >= 0.98 {
-            true
+        let rate = self.rate.clamp(0.0, 1.0);
+        if rate >= 0.98 {
+            return Pace::Play;
+        }
+        if rate <= 0.01 {
+            return Pace::Still;
+        }
+        let interval = 1000.0 / (STEP_FPS * rate);
+        let elapsed = now.saturating_duration_since(self.cycle_start).as_secs_f64() * 1000.0;
+        if elapsed >= interval {
+            self.cycle_start = now;
+            Pace::Advance
         } else {
-            let play_ms = rate * THROTTLE_WINDOW_MS;
-            if play_ms < THROTTLE_MIN_PLAY_MS {
-                false
-            } else {
-                let mut elapsed = now.saturating_duration_since(self.cycle_start);
-                if elapsed.as_secs_f64() * 1000.0 >= THROTTLE_WINDOW_MS {
-                    self.cycle_start = now;
-                    elapsed = Duration::from_millis(0);
-                }
-                elapsed.as_secs_f64() * 1000.0 < play_ms
-            }
-        };
-        if self.paused == !want_play {
-            return None;
+            Pace::Still
         }
-        self.paused = !want_play;
-        Some(want_play)
     }
 }
 
@@ -313,7 +339,8 @@ struct Surface {
     video: Option<Video>,
     still: Option<Still>,
     kind: SurfaceKind,
-    throttle: Throttle,
+    throttle: Ease,
+    pace: Option<Pace>,
     item: PathBuf,
     position_ms: f64,
     play: bool,
@@ -337,7 +364,8 @@ impl Surface {
             video,
             still: None,
             kind: SurfaceKind::Video,
-            throttle: Throttle::new(),
+            throttle: Ease::new(),
+            pace: None,
             item: PathBuf::new(),
             position_ms: 0.0,
             play: false,
@@ -465,6 +493,11 @@ struct Host {
     surfaces: Vec<Surface>,
     visible: bool,
     saver: bool,
+    /// Live wallpaper: the clip keeps running on the desktop after the saver.
+    live: bool,
+    /// While set, the core's saver settle pause is skipped, so a live
+    /// wallpaper never stops for the freeze the core performs on the way out.
+    linger_until: Option<Instant>,
     cursor_hidden: bool,
     pending: Option<Pending>,
     awaiting: Option<u8>,
@@ -543,6 +576,8 @@ impl Host {
             surfaces,
             visible: !deferred && !config.item.is_empty(),
             saver: false,
+            live: config.mode == Mode::Live,
+            linger_until: None,
             cursor_hidden: false,
             pending: None,
             awaiting: None,
@@ -583,18 +618,34 @@ impl Host {
         }
     }
 
-    /// Applies the frame-holding duty cycle of every surface.
+    /// Applies the eased pace of every surface: full speed, still, or a
+    /// single-frame advance.
     fn throttle_tick(&mut self) {
         let now = Instant::now();
         for surface in &mut self.surfaces {
-            let Some(play) = surface.throttle.step(now) else {
+            let pace = surface.throttle.step(now);
+            let Some(video) = &mut surface.video else {
                 continue;
             };
-            if let Some(video) = &mut surface.video {
-                if play {
-                    video.play();
-                } else {
-                    video.pause();
+            match pace {
+                Pace::Play => {
+                    if surface.pace != Some(Pace::Play) {
+                        video.play();
+                        surface.pace = Some(Pace::Play);
+                    }
+                }
+                Pace::Still => {
+                    if surface.pace != Some(Pace::Still) {
+                        video.pause();
+                        surface.pace = Some(Pace::Still);
+                    }
+                }
+                Pace::Advance => {
+                    if surface.pace != Some(Pace::Still) {
+                        video.pause();
+                        surface.pace = Some(Pace::Still);
+                    }
+                    video.step(1);
                 }
             }
         }
@@ -707,16 +758,28 @@ impl Host {
                         if let Some(video) = &mut surface.video {
                             video.play();
                         }
-                        surface.throttle.play();
+                        surface.throttle.resume();
+                        surface.pace = Some(Pace::Play);
                         surface.play = true;
                     }
                 }
                 Command::Pause => {
+                    if self.live && self.linger_until.is_some_and(|until| Instant::now() < until)
+                    {
+                        // The core freezes the picture for the hand-off even
+                        // when the wallpaper is live; there the saver should
+                        // just disappear and the clip keep playing. Only the
+                        // first pause of the hand-off is dropped, so a later
+                        // fullscreen pause still reaches the pipeline.
+                        self.linger_until = None;
+                        continue;
+                    }
                     for surface in &mut self.surfaces {
                         if let Some(video) = &mut surface.video {
                             video.pause();
                         }
                         surface.throttle.hold();
+                        surface.pace = Some(Pace::Still);
                         surface.play = false;
                     }
                 }
@@ -738,14 +801,31 @@ impl Host {
                 }
                 Command::Place(layer) => {
                     self.saver = layer == Layer::Fullscreen;
+                    if self.saver {
+                        self.linger_until = None;
+                    }
+                    // Paint the frame that is already decoded before the
+                    // surface changes parent. A window that is shown with an
+                    // empty swap chain flashes its bare surface for a frame,
+                    // which read as a flicker at the start of the saver.
+                    for surface in &mut self.surfaces {
+                        if let Some(video) = &mut surface.video {
+                            video.pause();
+                            video.step(1);
+                            surface.pace = Some(Pace::Still);
+                        }
+                    }
                     // The layer is already on screen when the picture starts
                     // settling: from still after the saver appears, to still
-                    // after it disappears.
+                    // after it disappears. A live wallpaper has nothing to
+                    // settle: the saver disappears and the clip keeps running.
                     for surface in &mut self.surfaces {
                         if self.saver {
-                            surface.throttle.ease_from(0.0);
+                            surface.throttle.ease_to(1.0);
+                        } else if self.live {
+                            surface.throttle.play();
                         } else {
-                            surface.throttle.ease_from(1.0);
+                            surface.throttle.ease_to(0.0);
                         }
                     }
                     if !self.saver {
@@ -755,8 +835,15 @@ impl Host {
                         } else {
                             desktop::fallback_worker()
                         };
+                        if self.live {
+                            self.linger_until =
+                                Some(Instant::now() + Duration::from_millis(3_000));
+                        }
                     }
                     self.place_all();
+                    for surface in &mut self.surfaces {
+                        surface.throttle.prime();
+                    }
                 }
                 Command::Cursor(show) => self.set_cursor(show),
                 Command::Still { base, over } => {

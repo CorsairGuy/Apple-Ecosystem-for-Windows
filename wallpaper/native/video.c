@@ -363,11 +363,30 @@ int video_pause(Video *v) {
  * pipeline (d3d11compositor over a network source) leaves it waiting inside
  * the seek and stops presenting frames: the window thread then looks hung, and
  * the decode clock jumps to a later keyframe, which reads as the clip running
- * fast. A pause is the only rate change that is safe here. */
+ * fast. Slow motion is produced by stepping whole frames instead. */
 int video_set_rate(Video *v, double rate) {
   if (!v || !v->pipeline) return 0;
   if (rate <= 0.0) return video_pause(v);
   return 1;
+}
+
+/* Presents exactly `frames` decoded frames, one after another, with the
+ * pipeline paused. Unlike a duty-cycled pause this is real slow motion: every
+ * step paints the next picture, so the cadence can be slowed to any speed and
+ * stopped on the frame that is on screen. */
+int video_step(Video *v, int frames) {
+  if (!v || !v->pipeline) return 0;
+  if (frames <= 0) frames = 1;
+  if (GST_STATE(v->pipeline) != GST_STATE_PAUSED &&
+      gst_element_set_state(v->pipeline, GST_STATE_PAUSED) ==
+          GST_STATE_CHANGE_FAILURE)
+    return 0;
+  return gst_element_send_event(
+             v->pipeline,
+             gst_event_new_step(GST_FORMAT_BUFFERS, (guint)frames, 1.0, TRUE,
+                                FALSE))
+             ? 1
+             : 0;
 }
 
 double video_slot_frame_ms(const Video *v, int slot) {
