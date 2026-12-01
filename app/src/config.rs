@@ -201,9 +201,6 @@ impl Config {
             prefetch: self.prefetch,
             offline: self.offline,
             stream: streaming,
-            // The host turns this ramp into frame holding, so the saver eases
-            // in and out without a single seek.
-            decel_seconds: 1.4,
             day_manifest: if self.day_manifest.is_empty() {
                 PathBuf::new()
             } else {

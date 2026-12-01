@@ -19,7 +19,8 @@ use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime, Get
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, FindWindowExW, FindWindowW, GetClassNameW, GetForegroundWindow, GetParent,
-    GetWindow, GetWindowLongPtrW, GetWindowRect, IsWindow, RegisterClassW, SendMessageTimeoutW,
+    GetWindow, GetWindowLongPtrW, GetWindowRect, IsWindow, IsWindowVisible, RegisterClassW,
+    SendMessageTimeoutW,
     SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_STYLE, GW_CHILD, GW_HWNDFIRST,
     GW_HWNDNEXT, HCURSOR, HMENU, HWND_TOP, HWND_TOPMOST, SMTO_NORMAL, SWP_NOACTIVATE, SWP_SHOWWINDOW,
     SW_HIDE, SW_SHOWNOACTIVATE, WNDCLASSW, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
@@ -113,7 +114,12 @@ pub fn place_surface(hwnd: HWND, rect: MonitorRect, saver: bool, worker: HWND, s
             rect.h,
             flags,
         );
-        ShowWindow(hwnd, if show { SW_SHOWNOACTIVATE } else { SW_HIDE });
+        let visible = IsWindowVisible(hwnd).as_bool();
+        if show && !visible {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        } else if !show && visible {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
     }
 }
 

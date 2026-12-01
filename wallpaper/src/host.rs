@@ -13,7 +13,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use wallpaper_core::control::ControlCommand;
-use wallpaper_core::engine::{Command, Engine, EngineConfig, Event, HostState, Layer};
+use wallpaper_core::engine::{Command, Engine, EngineConfig, Event, HostState, Layer, SAVER_EASE_MS};
 use wallpaper_core::monitor::MonitorRect;
 use wallpaper_core::status::EngineStatus;
 
@@ -224,9 +224,13 @@ enum SurfaceKind {
 /// pipeline for part of every window. While it is paused the sink keeps the
 /// last frame on screen, and playback continues from that same frame, so the
 /// picture never jumps and the speed cannot follow the refresh rate.
+///
+/// The ease belongs to the host, not to the core: the saver layer changes
+/// instantly and the picture settles on the layer that is already visible.
 struct Throttle {
     rate: f64,
-    active: bool,
+    held: bool,
+    ease: Option<(Instant, f64)>,
     paused: bool,
     cycle_start: Instant,
 }
@@ -238,40 +242,52 @@ impl Throttle {
     fn new() -> Throttle {
         Throttle {
             rate: 1.0,
-            active: true,
+            held: false,
+            ease: None,
             paused: false,
             cycle_start: Instant::now(),
         }
     }
 
-    fn set_rate(&mut self, rate: f64) {
-        self.rate = rate.clamp(0.0, 1.0);
+    /// Start an ease from `from` (0.0 still, 1.0 full speed) to the other end.
+    fn ease_from(&mut self, from: f64) {
+        if self.held {
+            return;
+        }
+        self.rate = from;
+        self.ease = Some((Instant::now(), from));
     }
 
-    /// The engine wants the clip playing (a resume or a fresh open).
     fn play(&mut self) {
+        self.held = false;
+        self.ease = None;
         self.rate = 1.0;
-        self.active = true;
-        self.paused = false;
-        self.cycle_start = Instant::now();
     }
 
-    /// The engine wants the clip frozen: hold this frame for good.
     fn hold(&mut self) {
+        self.held = true;
+        self.ease = None;
         self.rate = 0.0;
-        self.active = false;
-        self.paused = true;
     }
 
     /// `Some(true)` to play, `Some(false)` to pause, `None` when nothing
     /// changes. The duty cycle is `rate` of every window spent playing.
     fn step(&mut self, now: Instant) -> Option<bool> {
-        let want_play = if !self.active {
-            false
-        } else if self.rate >= 0.98 {
+        if let Some((start, from)) = self.ease {
+            let t = (now.saturating_duration_since(start).as_secs_f64() * 1000.0
+                / SAVER_EASE_MS)
+                .clamp(0.0, 1.0);
+            let eased = t * t * (3.0 - 2.0 * t);
+            self.rate = from + (1.0 - from) * eased;
+            if t >= 1.0 {
+                self.ease = None;
+            }
+        }
+        let rate = if self.held { 0.0 } else { self.rate };
+        let want_play = if rate >= 0.98 {
             true
         } else {
-            let play_ms = self.rate * THROTTLE_WINDOW_MS;
+            let play_ms = rate * THROTTLE_WINDOW_MS;
             if play_ms < THROTTLE_MIN_PLAY_MS {
                 false
             } else {
@@ -704,11 +720,6 @@ impl Host {
                         surface.play = false;
                     }
                 }
-                Command::Rate(rate) => {
-                    for surface in &mut self.surfaces {
-                        surface.throttle.set_rate(rate);
-                    }
-                }
                 Command::Loop(looping) => {
                     for surface in &mut self.surfaces {
                         if let Some(video) = &mut surface.video {
@@ -727,6 +738,16 @@ impl Host {
                 }
                 Command::Place(layer) => {
                     self.saver = layer == Layer::Fullscreen;
+                    // The layer is already on screen when the picture starts
+                    // settling: from still after the saver appears, to still
+                    // after it disappears.
+                    for surface in &mut self.surfaces {
+                        if self.saver {
+                            surface.throttle.ease_from(0.0);
+                        } else {
+                            surface.throttle.ease_from(1.0);
+                        }
+                    }
                     if !self.saver {
                         let (worker, _) = desktop::request_worker();
                         self.worker = if worker.0 != 0 {
@@ -945,15 +966,6 @@ impl Host {
                 return Some(note);
             }
             return None;
-        }
-
-        // The saver covers the desktop, and anything that painted over it
-        // leaves torn pixels behind. Asking for an expose is cheap and keeps
-        // the presented frame whole.
-        for surface in &mut self.surfaces {
-            if let Some(video) = &mut surface.video {
-                video.redraw();
-            }
         }
 
         if !self.saver && self.worker.0 != 0 {
