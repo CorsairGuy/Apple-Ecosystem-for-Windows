@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 //! Apple Ecosystem for Windows: one tray application for the AirPlay receiver
 //! and the wallpaper engine. Both run in their own threads; this process owns
 //! the tray icon, the settings window and their lifetimes.
@@ -376,12 +378,25 @@ fn self_test(config: &Config) -> i32 {
     let viewer = helper_path("video-viewer.exe", "APPLE_AIRPLAY_VIDEO_VIEWER");
     let photo = helper_path("photo-viewer.exe", "APPLE_AIRPLAY_PHOTO_VIEWER");
     match receiver_self_test(&airplay, player, viewer, photo) {
-        Ok(()) => 0,
+        Ok(report) => {
+            report_self_test(&report);
+            0
+        }
         Err(error) => {
-            eprintln!("AIRPLAY SELF-TEST failed: {error}");
+            report_self_test(&format!("AIRPLAY SELF-TEST failed: {error}"));
             1
         }
     }
+}
+
+/// The release build has no console, so the self-test leaves its report beside
+/// the logs; a debug run also writes it to the terminal.
+fn report_self_test(text: &str) {
+    let directory = config::app_dir().join("logs");
+    let _ = std::fs::create_dir_all(&directory);
+    let _ = std::fs::write(directory.join("self-test.log"), format!("{text}\n"));
+    #[cfg(debug_assertions)]
+    println!("{text}");
 }
 
 fn toggle_pause() {

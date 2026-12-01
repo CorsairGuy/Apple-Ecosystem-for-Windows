@@ -164,7 +164,7 @@ pub fn self_test(
     player: PathBuf,
     viewer: PathBuf,
     photo_viewer: PathBuf,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let mut config = config.clone();
     config.port = 7124;
     let mut handle = AirplayHandle::start(&config, player, viewer, photo_viewer)?;
@@ -212,11 +212,10 @@ pub fn self_test(
     if !server.contains("<integer>639</integer>") {
         return Err("/server-info does not advertise the video card mask".to_string());
     }
-    println!(
+    Ok(format!(
         "AIRPLAY SELF-TEST ok port={} model={} name=DEXP features={FEATURES:#x} accessory={ACCESSORY_TYPE}",
         config.port, MODEL
-    );
-    Ok(())
+    ))
 }
 
 fn http_get(port: u16, path: &str) -> Result<Vec<u8>, String> {

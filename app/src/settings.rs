@@ -18,13 +18,14 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowW, GetClientRect,
-    GetWindowTextLengthW, GetWindowTextW, IsWindow, RegisterClassW, SendMessageW,
-    SetForegroundWindow, SetTimer, ShowWindow, HMENU, SW_SHOW, WINDOW_STYLE, WNDCLASSW, WS_CHILD,
-    WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowW, GetClientRect,
+    GetWindowTextLengthW, GetWindowTextW, IsWindow, LoadCursorW, RegisterClassW, SendMessageW,
+    SetCursor, SetForegroundWindow, SetTimer, ShowWindow, HMENU, ICON_BIG, ICON_SMALL, IDC_ARROW,
+    SW_SHOW, WINDOW_STYLE, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 use crate::config::Config;
+use crate::icon;
 use crate::{app, apply_config, config_snapshot, current_status};
 
 const CLASS: &str = "WallpaperSettings";
@@ -37,7 +38,13 @@ const WM_SIZE: u32 = 0x0005;
 const WM_TIMER: u32 = 0x0113;
 const WM_LBUTTONUP: u32 = 0x0202;
 const WM_LBUTTONDOWN: u32 = 0x0201;
+const WM_SETCURSOR: u32 = 0x0020;
+const WM_SETICON: u32 = 0x0080;
 const WM_CTLCOLOREDIT: u32 = 0x0133;
+
+/// The window and taskbar glyph is one and the same HICON, kept for the life of
+/// the process so the class and the title bar keep drawing it.
+static WINDOW_ICON: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
 const ID_NAME: usize = 1001;
 const ID_PORT: usize = 1002;
@@ -55,6 +62,11 @@ const ID_SAVER: usize = 2004;
 // Geometry, in the units macOS uses: a 900 px window, a 220 px sidebar, cards
 // with 10 px corners and 44 px rows.
 const SIDEBAR: i32 = 220;
+// The sidebar is only its rows: no heading above them, equal margins on every
+// side, one shared step between the items.
+const SIDEBAR_ITEM_TOP: i32 = 20;
+const SIDEBAR_ITEM_STEP: i32 = 36;
+const SIDEBAR_ITEM_HEIGHT: i32 = 30;
 const CARD_RADIUS: i32 = 10;
 const ROW: i32 = 44;
 const FIELD_WIDTH: i32 = 300;
@@ -173,9 +185,15 @@ pub fn show() {
     let module = unsafe { GetModuleHandleW(PCWSTR::null()) }.expect("module handle");
     let instance = HINSTANCE(module.0);
     let class_name = wide(CLASS);
+    let window_icon = icon::apple_icon(icon::taskbar_uses_light_theme());
+    WINDOW_ICON.store(window_icon.0, std::sync::atomic::Ordering::Relaxed);
     let window_class = WNDCLASSW {
         lpfnWndProc: Some(settings_proc),
         hInstance: instance,
+        hIcon: window_icon,
+        // Without a class cursor the arrow stays whatever the last resize left
+        // behind, which reads as a window stuck in drag mode.
+        hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default(),
         hbrBackground: unsafe { CreateSolidBrush(COLORREF(C_WINDOW)) },
         lpszClassName: PCWSTR(class_name.as_ptr()),
         ..Default::default()
@@ -205,6 +223,7 @@ pub fn show() {
     app().lock().expect("app lock").settings = hwnd;
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = BringWindowToTop(hwnd);
         let _ = SetForegroundWindow(hwnd);
     }
 }
@@ -239,6 +258,23 @@ unsafe extern "system" fn settings_proc(
 ) -> LRESULT {
     match message {
         WM_CREATE => {
+            let window_icon = WINDOW_ICON.load(std::sync::atomic::Ordering::Relaxed);
+            if window_icon != 0 {
+                unsafe {
+                    let _ = SendMessageW(
+                        hwnd,
+                        WM_SETICON,
+                        WPARAM(ICON_BIG as usize),
+                        LPARAM(window_icon),
+                    );
+                    let _ = SendMessageW(
+                        hwnd,
+                        WM_SETICON,
+                        WPARAM(ICON_SMALL as usize),
+                        LPARAM(window_icon),
+                    );
+                }
+            }
             let (config, _) = config_snapshot();
             *ui().lock().expect("ui lock") = Some(Ui {
                 section: Section::General,
@@ -280,13 +316,23 @@ unsafe extern "system" fn settings_proc(
             paint(hwnd);
             LRESULT(0)
         }
-        WM_LBUTTONUP => {
+        WM_LBUTTONDOWN => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             clicked(hwnd, x, y);
             LRESULT(0)
         }
-        WM_LBUTTONDOWN => LRESULT(0),
+        WM_LBUTTONUP => LRESULT(0),
+        WM_SETCURSOR => {
+            // Every hit is a plain arrow: the drawn rows are the only controls.
+            if (lparam.0 & 0xFFFF) == 1 {
+                unsafe {
+                    SetCursor(LoadCursorW(None, IDC_ARROW).unwrap_or_default());
+                }
+                return LRESULT(1);
+            }
+            DefWindowProcW(hwnd, message, wparam, lparam)
+        }
         WM_COMMAND => {
             let control = (wparam.0 & 0xFFFF) as usize;
             match control {
@@ -502,8 +548,8 @@ fn clicked(hwnd: HWND, x: i32, y: i32) {
         .into_iter()
         .enumerate()
     {
-        let top = 92 + index as i32 * 34;
-        if x >= 12 && x <= SIDEBAR - 12 && y >= top && y <= top + 30 {
+        let top = SIDEBAR_ITEM_TOP + index as i32 * SIDEBAR_ITEM_STEP;
+        if x >= 12 && x <= SIDEBAR - 12 && y >= top && y <= top + SIDEBAR_ITEM_HEIGHT {
             let changed = {
                 let mut guard = ui().lock().expect("ui lock");
                 let state = guard.as_mut().expect("ui");
@@ -759,30 +805,16 @@ fn paint(hwnd: HWND) {
         }
     };
 
-    draw_text(
-        memory,
-        "Настройки",
-        RECT {
-            left: 20,
-            top: 24,
-            right: SIDEBAR - 12,
-            bottom: 56,
-        },
-        fonts().title,
-        COLORREF(C_TEXT),
-        DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX,
-    );
-
     for (index, section) in [Section::General, Section::AirPlay, Section::Wallpaper]
         .into_iter()
         .enumerate()
     {
-        let top = 92 + index as i32 * 34;
+        let top = SIDEBAR_ITEM_TOP + index as i32 * SIDEBAR_ITEM_STEP;
         let rect = RECT {
             left: 12,
             top,
             right: SIDEBAR - 12,
-            bottom: top + 30,
+            bottom: top + SIDEBAR_ITEM_HEIGHT,
         };
         if state.0 == section {
             fill_round(memory, rect, COLORREF(C_SELECTED), CARD_RADIUS - 2);
@@ -793,8 +825,8 @@ fn paint(hwnd: HWND) {
             RECT {
                 left: rect.left + 14,
                 top,
-                right: rect.right - 8,
-                bottom: top + 30,
+                right: rect.right - 14,
+                bottom: top + SIDEBAR_ITEM_HEIGHT,
             },
             fonts().body,
             COLORREF(C_TEXT),

@@ -138,10 +138,24 @@ function Write-Shortcut([string]$script) {
 if ($Build -or (Test-Stale)) { Invoke-Build }
 if (-not (Test-Path $built)) { throw "The release binary is missing: $built" }
 
+# Windows keeps a just-stopped executable mapped for a moment; retry the
+# replacement instead of failing the whole install on that race.
+function Copy-WithRetry([string]$source, [string]$destination) {
+    for ($attempt = 0; $attempt -lt 12; $attempt++) {
+        try {
+            Copy-Item -Force $source $destination -ErrorAction Stop
+            return
+        } catch [System.IO.IOException] {
+            if ($attempt -eq 11) { throw }
+            Start-Sleep -Milliseconds 400
+        }
+    }
+}
+
 Write-Host "Installing into $InstallDir"
 Stop-RunningCopy
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-Copy-Item -Force $built (Join-Path $InstallDir $exeName)
+Copy-WithRetry $built (Join-Path $InstallDir $exeName)
 Copy-Helpers
 $version = (& git -C $root rev-parse --short HEAD).Trim()
 Set-Content -Path (Join-Path $InstallDir 'version.txt') `
