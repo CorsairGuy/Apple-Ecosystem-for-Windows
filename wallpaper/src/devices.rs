@@ -51,6 +51,7 @@ extern "C" {
     pub fn video_clear_eos(video: *mut VideoOpaque);
     pub fn video_error(video: *const VideoOpaque) -> *const c_char;
     pub fn video_set_loop(video: *mut VideoOpaque, looping: c_int);
+    pub fn video_redraw(video: *mut VideoOpaque);
     pub fn video_state(video: *const VideoOpaque) -> c_int;
 
     pub fn http_stream_open(url: *const c_char, error: *mut c_char, cap: c_int) -> *mut c_void;
@@ -196,6 +197,12 @@ impl Video {
 
     pub fn frame_ms(&self) -> f64 {
         unsafe { video_frame_ms(self.raw) }
+    }
+
+    /// Repaints the last frame after the window was moved, restacked or
+    /// uncovered; a Direct3D swap chain does not do that by itself.
+    pub fn redraw(&mut self) {
+        unsafe { video_redraw(self.raw) }
     }
 
     pub fn duration_ms(&self) -> f64 {

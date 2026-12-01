@@ -56,6 +56,11 @@ int video_take_eos(Video *v, int slot);
 /* Forget pending EOS flags, e.g. from the slot that just faded out. */
 void video_clear_eos(Video *v);
 
+/* Redraw the last presented frame. A Direct3D swap chain is not repainted by
+ * Windows when the window is restacked or uncovered, so the saver asks for an
+ * expose instead of leaving a stale or torn picture on screen. */
+void video_redraw(Video *v);
+
 /* Last GStreamer error, empty when none. */
 const char *video_error(Video *v);
 /* Restart the active file from 0 after EOS (live wallpaper loop). */

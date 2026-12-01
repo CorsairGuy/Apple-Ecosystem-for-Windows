@@ -8,7 +8,7 @@ use std::sync::{Mutex, OnceLock};
 use wallpaper_core::control::ControlCommand;
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
     CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, InvalidateRect,
@@ -16,12 +16,14 @@ use windows::Win32::Graphics::Gdi::{
     DRAW_TEXT_FORMAT, PS_SOLID, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
     DT_WORDBREAK, FF_DONTCARE, FW_BOLD, FW_NORMAL, HDC, HGDIOBJ, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
 };
+use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowW, GetClientRect,
-    GetWindowTextLengthW, GetWindowTextW, IsWindow, LoadCursorW, RegisterClassW, SendMessageW,
-    SetCursor, SetForegroundWindow, SetTimer, ShowWindow, HMENU, ICON_BIG, ICON_SMALL, IDC_ARROW,
-    SW_SHOW, WINDOW_STYLE, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    GetCursorPos, GetWindowTextLengthW, GetWindowTextW, IsWindow, LoadCursorW, RegisterClassW,
+    SendMessageW, SetCursor, SetForegroundWindow, SetTimer, ShowWindow, HMENU, ICON_BIG, ICON_SMALL,
+    IDC_ARROW, IDC_HAND, SW_SHOW, WINDOW_STYLE, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN,
+    WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 use crate::config::Config;
@@ -324,10 +326,16 @@ unsafe extern "system" fn settings_proc(
         }
         WM_LBUTTONUP => LRESULT(0),
         WM_SETCURSOR => {
-            // Every hit is a plain arrow: the drawn rows are the only controls.
+            // The rows are drawn, not child controls, so the pointer shape is
+            // chosen here: a hand over anything that reacts to a click.
             if (lparam.0 & 0xFFFF) == 1 {
+                let arrow = if pointer_on_control(hwnd) {
+                    IDC_HAND
+                } else {
+                    IDC_ARROW
+                };
                 unsafe {
-                    SetCursor(LoadCursorW(None, IDC_ARROW).unwrap_or_default());
+                    SetCursor(LoadCursorW(None, arrow).unwrap_or_default());
                 }
                 return LRESULT(1);
             }
@@ -540,6 +548,33 @@ fn child(hwnd: HWND, id: usize) -> Option<HWND> {
         windows::Win32::UI::WindowsAndMessaging::GetDlgItem(hwnd, id as i32)
     };
     (control.0 != 0).then_some(control)
+}
+
+/// Whether the pointer is over a sidebar row, a switch or a button.
+fn pointer_on_control(hwnd: HWND) -> bool {
+    let mut point = POINT::default();
+    if unsafe { GetCursorPos(&mut point) }.is_err() {
+        return false;
+    }
+    if !unsafe { ScreenToClient(hwnd, &mut point) }.as_bool() {
+        return false;
+    }
+    for index in 0..3 {
+        let top = SIDEBAR_ITEM_TOP + index * SIDEBAR_ITEM_STEP;
+        if point.x >= 12
+            && point.x <= SIDEBAR - 12
+            && point.y >= top
+            && point.y <= top + SIDEBAR_ITEM_HEIGHT
+        {
+            return true;
+        }
+    }
+    elements(hwnd).iter().any(|element| {
+        point.x >= element.rect.left
+            && point.x <= element.rect.right
+            && point.y >= element.rect.top
+            && point.y <= element.rect.bottom
+    })
 }
 
 fn clicked(hwnd: HWND, x: i32, y: i32) {

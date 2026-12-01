@@ -400,7 +400,18 @@ double video_slot_duration_ms(const Video *v, int slot) {
 }
 
 double video_frame_ms(const Video *v) {
-  return video_slot_frame_ms(v, v ? v->active : 0);
+  if (!v) return 0.0;
+  double frame = video_slot_frame_ms(v, v->active);
+  if (frame > 0.0) return frame;
+  /* A source can deliver buffers whose PTS the probe never sees, which left the
+   * engine believing the clip stood at zero for its whole run. The pipeline
+   * position is the clock the sink presents on, so fall back to it. */
+  gint64 position = 0;
+  if (v->pipeline &&
+      gst_element_query_position(v->pipeline, GST_FORMAT_TIME, &position) &&
+      position > 0)
+    return (double)position / GST_MSECOND;
+  return frame;
 }
 
 double video_duration_ms(const Video *v) {
@@ -480,4 +491,10 @@ int video_state(const Video *v) {
 
 void video_set_loop(Video *v, int loop) {
   if (v) v->loop = loop;
+}
+
+void video_redraw(Video *v) {
+  if (!v || !v->sink) return;
+  if (GST_IS_VIDEO_OVERLAY(v->sink))
+    gst_video_overlay_expose(GST_VIDEO_OVERLAY(v->sink));
 }

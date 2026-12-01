@@ -474,8 +474,13 @@ impl Host {
     }
 
     fn place_all(&mut self) {
-        for surface in &self.surfaces {
+        for surface in &mut self.surfaces {
             surface.place(self.saver, self.worker, self.visible);
+            // A swap chain keeps the picture it had when the window was
+            // restacked; repaint so the saver does not start on stale pixels.
+            if let Some(video) = &mut surface.video {
+                video.redraw();
+            }
         }
     }
 
@@ -810,6 +815,15 @@ impl Host {
             return;
         }
 
+        // The saver covers the desktop, and anything that painted over it
+        // leaves torn pixels behind. Asking for an expose is cheap and keeps
+        // the presented frame whole.
+        for surface in &mut self.surfaces {
+            if let Some(video) = &mut surface.video {
+                video.redraw();
+            }
+        }
+
         if !self.saver && self.worker.0 != 0 {
             let detached = self
                 .surfaces
@@ -970,6 +984,7 @@ fn run(
     engine.set_monitors(monitors.clone());
 
     let mut prefetched_at = Instant::now() - std::time::Duration::from_secs(10);
+    let mut frame_at = Instant::now() - std::time::Duration::from_secs(10);
     let mut host = match Host::new(&config, monitors) {
         Ok(host) => host,
         Err(error) => {
@@ -1039,6 +1054,19 @@ fn run(
         }
 
         let snapshot = engine.status(&state);
+        // A slow line makes "the clip runs too fast" and "the clip stalls" look
+        // alike; the saver writes the media clock next to the wall clock.
+        if snapshot.saver_active && frame_at.elapsed().as_secs() >= 5 {
+            frame_at = Instant::now();
+            if let Some(file) = log_file.as_mut() {
+                use std::io::Write;
+                let _ = writeln!(
+                    file,
+                    "FRAME ms={:.1} duration={:.1} rate={:.3}",
+                    snapshot.position_ms, state.duration_ms, snapshot.rate
+                );
+            }
+        }
         host.publish_saver(snapshot.saver_active);
         if let Ok(mut slot) = status.lock() {
             *slot = Some(snapshot);
