@@ -3,6 +3,7 @@
 //! the tray icon, the settings window and their lifetimes.
 
 mod config;
+mod icon;
 mod settings;
 
 use std::path::PathBuf;
@@ -23,10 +24,9 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, LoadIconW, PostMessageW, PostQuitMessage,
-    RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer, TrackPopupMenu,
-    TranslateMessage, HMENU, IDI_APPLICATION, MF_GRAYED, MF_STRING, MSG, TPM_BOTTOMALIGN,
-    TPM_RIGHTBUTTON, WNDCLASSW,
+    DispatchMessageW, GetCursorPos, GetMessageW, PostMessageW, PostQuitMessage, RegisterClassW,
+    RegisterWindowMessageW, SetForegroundWindow, SetTimer, TrackPopupMenu, TranslateMessage, HMENU,
+    MF_GRAYED, MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, WNDCLASSW,
 };
 
 use config::Config;
@@ -371,7 +371,7 @@ fn copy_tip(icon: &mut NOTIFYICONDATAW, text: &str) {
 }
 
 fn add_icon(tray: HWND) {
-    let icon = unsafe { LoadIconW(HINSTANCE(0), IDI_APPLICATION) }.unwrap_or_default();
+    let icon = icon::apple_icon();
     let mut data = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: tray,

@@ -1070,7 +1070,7 @@ static gboolean bus_message(GstBus *bus, GstMessage *message, gpointer data) {
      * again shortly instead of quitting on the first try. */
     const gboolean fatal = error && error->domain == GST_CORE_ERROR &&
                            error->code == GST_CORE_ERROR_MISSING_PLUGIN;
-    if (app->wait && !app->started && app->retries < 80 && !fatal) {
+    if (app->wait && !app->started && app->retries < 240 && !fatal) {
       app->retries++;
       fprintf(stderr, "WAIT retry %d: %s\n", app->retries,
               error ? error->message : "unknown");
