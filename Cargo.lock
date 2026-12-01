@@ -69,6 +69,7 @@ dependencies = [
  "hls",
  "media",
  "mirror",
+ "plist",
  "runtime",
  "sessions",
  "tokio",

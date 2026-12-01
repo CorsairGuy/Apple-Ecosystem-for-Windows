@@ -6,6 +6,7 @@
 //! icon and working mirroring on the iPhone; changing it needs a deliberate
 //! experiment, not a settings slider.
 
+use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -172,28 +173,53 @@ pub fn self_test(
     let server = http_get(config.port, "/server-info")?;
     handle.stop();
 
-    for expected in [MODEL, "DEXP"] {
-        if !info.contains(expected) {
-            return Err(format!("/info does not contain {expected}"));
-        }
+    let card = plist::Value::from_reader(Cursor::new(&info))
+        .map_err(|error| format!("/info is not a plist: {error}"))?;
+    let card = card
+        .as_dictionary()
+        .ok_or_else(|| "/info is not a dictionary".to_string())?;
+    let text = |key: &str| card.get(key).and_then(|value| value.as_string());
+    if text("name") != Some("DEXP") {
+        return Err("/info does not advertise the DEXP name".to_string());
     }
+    if text("model") != Some(MODEL) {
+        return Err("/info does not advertise the TV model".to_string());
+    }
+    let features = card
+        .get("features")
+        .and_then(|value| value.as_unsigned_integer());
+    // The profile is configured with FEATURES; the runtime adds the HLS
+    // capability bit for screen profiles, which YouTube needs to open the
+    // reverse channel.
+    let expected = FEATURES | device::Features::HLS;
+    if features != Some(expected) {
+        return Err(format!(
+            "/info features {features:?} do not match {expected:#x} ({FEATURES:#x} + HLS)"
+        ));
+    }
+    let accessory = card
+        .get("accessoryType")
+        .and_then(|value| value.as_unsigned_integer());
+    if accessory != Some(ACCESSORY_TYPE) {
+        return Err(format!(
+            "/info accessory type {accessory:?} does not match {ACCESSORY_TYPE}"
+        ));
+    }
+    let server = String::from_utf8_lossy(&server);
     if !server.contains(MODEL) {
         return Err("/server-info does not contain the TV model".to_string());
     }
     if !server.contains("<integer>639</integer>") {
         return Err("/server-info does not advertise the video card mask".to_string());
     }
-    if !info.contains("accessoryType") && !info.contains("accessory") {
-        return Err("/info does not carry the accessory type".to_string());
-    }
     println!(
-        "AIRPLAY SELF-TEST ok port={} model={} name=DEXP",
+        "AIRPLAY SELF-TEST ok port={} model={} name=DEXP features={FEATURES:#x} accessory={ACCESSORY_TYPE}",
         config.port, MODEL
     );
     Ok(())
 }
 
-fn http_get(port: u16, path: &str) -> Result<String, String> {
+fn http_get(port: u16, path: &str) -> Result<Vec<u8>, String> {
     use std::io::{Read, Write};
     use std::net::TcpStream;
 
@@ -244,5 +270,5 @@ fn http_get(port: u16, path: &str) -> Result<String, String> {
     let end = length
         .map(|length| (body_at + length).min(response.len()))
         .unwrap_or(response.len());
-    Ok(String::from_utf8_lossy(&response[body_at..end]).into_owned())
+    Ok(response[body_at..end].to_vec())
 }

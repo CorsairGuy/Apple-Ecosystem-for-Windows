@@ -19,5 +19,6 @@ audio_stream = { git = "https://github.com/CorsairGuy/AirPlay", rev = "f7d038383
 mirror = { git = "https://github.com/CorsairGuy/AirPlay", rev = "f7d03838339232fe45051d83319742d37d17e173" }
 video = { git = "https://github.com/CorsairGuy/AirPlay", rev = "f7d03838339232fe45051d83319742d37d17e173" }
 hls = { git = "https://github.com/CorsairGuy/AirPlay", rev = "f7d03838339232fe45051d83319742d37d17e173" }
+plist = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "time", "signal"] }
 tracing = "0.1"
