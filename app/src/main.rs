@@ -264,7 +264,7 @@ fn init_logs() {
 fn airplay_config(config: &Config) -> AirplayConfig {
     AirplayConfig {
         enabled: config.airplay_enabled,
-        name: "DEXP".to_string(),
+        name: config.airplay_name.clone(),
         port: config.airplay_port,
         audio_device: config.airplay_audio.clone(),
         state_dir: config.state_dir.join("airplay"),
