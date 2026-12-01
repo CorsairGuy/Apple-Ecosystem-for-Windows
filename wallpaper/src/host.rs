@@ -370,7 +370,10 @@ impl Host {
         let host_ready = create_event("Local\\WallpaperHostReady", true);
         let saver_active = create_event("Local\\WallpaperSaverActive", true);
 
-        let worker = desktop::request_worker().0;
+        let mut worker = desktop::request_worker().0;
+        if worker.0 == 0 {
+            worker = desktop::fallback_worker();
+        }
         let mut surfaces = Vec::with_capacity(monitors.len());
         for rect in monitors {
             let surface = Surface::new(instance, rect);
@@ -449,18 +452,36 @@ impl Host {
                     looping,
                 } => {
                     self.awaiting = Some(0);
+                    let mut failure = None;
                     for surface in &mut self.surfaces {
                         if let Err(error) = surface.open_video(&path, position_ms, play, looping) {
-                            self.video_error = error;
+                            failure = Some(error);
                         }
+                    }
+                    match failure {
+                        Some(error) => {
+                            self.awaiting = None;
+                            self.video_error = error.clone();
+                            push_event(Event::Failed(error));
+                        }
+                        None => push_event(Event::Opened {
+                            ok: true,
+                            error: String::new(),
+                        }),
                     }
                 }
                 Command::Crossfade { path, slot, .. } => {
                     self.awaiting = Some(slot);
+                    let mut failure = None;
                     for surface in &mut self.surfaces {
                         if let Err(error) = surface.crossfade(&path, slot) {
-                            self.video_error = error;
+                            failure = Some(error);
                         }
+                    }
+                    if let Some(error) = failure {
+                        self.awaiting = None;
+                        self.video_error = error.clone();
+                        push_event(Event::Failed(error));
                     }
                 }
                 Command::CancelCrossfade { slot } => {
@@ -533,22 +554,25 @@ impl Host {
                     self.saver = layer == Layer::Fullscreen;
                     if !self.saver {
                         let (worker, _) = desktop::request_worker();
-                        if worker.0 != 0 {
-                            self.worker = worker;
-                        }
+                        self.worker = if worker.0 != 0 {
+                            worker
+                        } else {
+                            desktop::fallback_worker()
+                        };
                     }
                     self.place_all();
                 }
                 Command::Cursor(show) => self.set_cursor(show),
                 Command::Still { base, over } => {
+                    let mut failure = None;
                     for surface in &mut self.surfaces {
                         match surface.ensure_still() {
                             Ok(still) => {
                                 if let Err(error) = still.set(&base, Some(&over)) {
-                                    self.video_error = error;
+                                    failure = Some(error);
                                 }
                             }
-                            Err(error) => self.video_error = error,
+                            Err(error) => failure = Some(error),
                         }
                         surface.kind = SurfaceKind::Still;
                         surface.still_pair = Some((base.clone(), over.clone()));
@@ -556,6 +580,10 @@ impl Host {
                         if let Some(still) = &mut surface.still {
                             still.render(0.0);
                         }
+                    }
+                    if let Some(error) = failure {
+                        self.video_error = error.clone();
+                        push_event(Event::Failed(error));
                     }
                 }
                 Command::StillWeight(weight) => {
@@ -665,12 +693,24 @@ impl Host {
         self.worker = if self.saver {
             HWND(0)
         } else {
-            desktop::request_worker().0
+            let (worker, _) = desktop::request_worker();
+            if worker.0 != 0 {
+                worker
+            } else {
+                desktop::fallback_worker()
+            }
         };
         for surface in &mut self.surfaces {
             if let Err(error) = surface.restore() {
                 self.video_error = error;
             }
+        }
+        // A surface recreated before its first frame must report it again so
+        // the core can reveal the hidden wallpaper layer.
+        if self.surfaces.iter().any(|surface| {
+            surface.kind == SurfaceKind::Video && !surface.item.as_os_str().is_empty()
+        }) {
+            self.awaiting = Some(0);
         }
         self.place_all();
     }

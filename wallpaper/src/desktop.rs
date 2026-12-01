@@ -44,10 +44,10 @@ pub fn register_class(
         lpszClassName: PCWSTR(class_name.as_ptr()),
         ..Default::default()
     };
-    let atom = unsafe { RegisterClassW(&window) };
-    if atom == 0 {
-        return Err(format!("cannot register the window class {name}"));
-    }
+    // A restarted host registers the same classes in the same process, so a
+    // zero atom is not an error here; a genuinely bad class fails when the
+    // first window is created.
+    let _ = unsafe { RegisterClassW(&window) };
     Ok(())
 }
 
@@ -168,6 +168,11 @@ fn find_sibling_worker() -> Option<HWND> {
     }
     let worker = unsafe { FindWindowExW(HWND(0), shell_parent, w!("WorkerW"), PCWSTR::null()) };
     (worker.0 != 0).then_some(worker)
+}
+
+/// `Progman` is the last-resort parent when no `WorkerW` can be created.
+pub fn fallback_worker() -> HWND {
+    unsafe { FindWindowW(w!("Progman"), PCWSTR::null()) }
 }
 
 /// Current wallpaper layer without asking the shell to create it.
