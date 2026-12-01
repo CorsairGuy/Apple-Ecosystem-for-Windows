@@ -129,8 +129,25 @@ install.cmd -NoLaunch  # установить и не запускать
 ```
 
 Команда поднимает приёмник на 7124, читает `/info` и `/server-info` и
-проверяет модель, имя и карточку видео. Проверка плеера на локальных
-фикстурах: `dexp-gst-player.exe <master.m3u8> --check`.
+проверяет модель, имя и карточку видео. Собранное приложение — оконное, без
+консоли, поэтому отчёт пишется в
+`%LOCALAPPDATA%\AppleEcosystem\logs\self-test.log` (в debug-сборке ещё и в
+терминал). Проверка плеера на локальных фикстурах:
+`dexp-gst-player.exe <master.m3u8> --check`.
+
+### Сертификат Apple и GStreamer
+
+GStreamer проверяет сертификаты через glib-networking, а в системном хранилище
+этой машины нет корневого сертификата Apple (`Apple Root CA`), поэтому https
+с `sylvan.apple.com` отклоняется ещё до первого байта. Обход встроен в оба
+плеера: на сигнале `source-setup` источникам GStreamer ставится
+`ssl-strict=false`. Соединение остаётся зашифрованным, снимается только
+проверка цепочки; каталог при этом всё равно разбирается с проверкой
+издателя. Оболочка `ssl-ca-file` с корнем Apple не помогает: gnutls в MSYS2
+игнорирует этот путь и читает свой `ca-bundle.crt`. Если нужна полная
+проверка, добавьте Apple Root CA в хранилище пользователя (`certutil -user
+-addstore Root AppleIncRootCertificate.cer`) или в `ca-bundle.crt` MSYS2 и
+уберите `ssl-strict=false`.
 
 ## Как связаны хост и ядро
 

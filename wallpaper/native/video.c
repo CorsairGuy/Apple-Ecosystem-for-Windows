@@ -74,6 +74,18 @@ static void capture_error(Video *v, GstMessage *message) {
   g_free(debug);
 }
 
+/* The system certificate store has no Apple root, so glib-networking refuses
+ * an https clip before a byte arrives. The connection stays encrypted; only the
+ * chain check is dropped, which is the same trust an http fetch would have. */
+static void relax_certificate(GstElement *bin, GstElement *source,
+                              gpointer data) {
+  (void)bin;
+  (void)data;
+  if (source &&
+      g_object_class_find_property(G_OBJECT_GET_CLASS(source), "ssl-strict"))
+    g_object_set(source, "ssl-strict", FALSE, NULL);
+}
+
 static void on_pad_added(GstElement *source, GstPad *pad, gpointer data) {
   (void)source;
   Slot *slot = data;
@@ -218,6 +230,9 @@ int video_open(Video *v, int slot, const char *path, int align,
 
   s->source = gst_element_factory_make("uridecodebin", NULL);
   s->queue = gst_element_factory_make("queue", NULL);
+  if (s->source)
+    g_signal_connect(s->source, "source-setup",
+                     G_CALLBACK(relax_certificate), NULL);
   if (!s->source || !s->queue) {
     if (error) snprintf(error, error_cap, "cannot create the source");
     release_slot(s);

@@ -959,6 +959,18 @@ static void attach_overlay(App *app, GstElement *sink) {
   app->layout_dirty = TRUE;
 }
 
+/* glib-networking checks certificates against a store without Apple's root, so
+ * an https HLS stream is refused. Keep the encryption, drop the chain check:
+ * an http stream would offer no more. */
+static void relax_certificate(GstElement *bin, GstElement *source,
+                              gpointer data) {
+  (void)bin;
+  (void)data;
+  if (source &&
+      g_object_class_find_property(G_OBJECT_GET_CLASS(source), "ssl-strict"))
+    g_object_set(source, "ssl-strict", FALSE, NULL);
+}
+
 static GstElement *make_video_sink(App *app) {
   static const char *names[] = {"d3d11videosink", "glimagesink", "autovideosink",
                                 NULL};
@@ -1313,6 +1325,8 @@ int main(int argc, char **argv) {
     fprintf(stderr, "no playbin3/playbin element\n");
     return 3;
   }
+  g_signal_connect(app.pipeline, "source-setup",
+                   G_CALLBACK(relax_certificate), NULL);
   g_object_set(app.pipeline, "uri", uri, NULL);
 
   if (check) {
