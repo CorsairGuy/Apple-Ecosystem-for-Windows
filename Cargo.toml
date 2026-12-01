@@ -9,7 +9,7 @@ rust-version = "1.75"
 publish = false
 
 [workspace.dependencies]
-wallpaper-core = { git = "https://github.com/CorsairGuy/Wallpaper", rev = "6483834" }
+wallpaper-core = { git = "https://github.com/CorsairGuy/Wallpaper", rev = "3df3f01" }
 windows = { version = "0.52", features = [
   "Win32_Foundation",
   "Win32_Security",
