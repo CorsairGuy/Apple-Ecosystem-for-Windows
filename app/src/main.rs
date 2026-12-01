@@ -176,7 +176,7 @@ pub(crate) fn restart_host() {
 }
 
 fn init_logs() {
-    let directory = config::default_dir().join("logs");
+    let directory = config::app_dir().join("logs");
     let _ = std::fs::create_dir_all(&directory);
     let writer = tracing_appender::rolling::never(&directory, "airplay.log");
     let filter = std::env::var("APPLE_LOG").unwrap_or_else(|_| "info".to_string());

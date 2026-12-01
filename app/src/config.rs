@@ -50,12 +50,17 @@ impl Default for Config {
     }
 }
 
-pub fn default_dir() -> PathBuf {
+/// The application's own data folder; the wallpaper keeps its state in the
+/// `wallpaper` subfolder, logs and helpers sit beside it.
+pub fn app_dir() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
         .join("AppleEcosystem")
-        .join("wallpaper")
+}
+
+pub fn default_dir() -> PathBuf {
+    app_dir().join("wallpaper")
 }
 
 pub fn default_path() -> PathBuf {
