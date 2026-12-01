@@ -513,8 +513,16 @@ impl Host {
         }
     }
 
-    fn apply(&mut self, commands: Vec<Command>) {
+    fn apply(&mut self, commands: Vec<Command>, log: &mut Option<std::fs::File>) {
         for command in commands {
+            // A state change on the pipeline and a window restack both run on
+            // this thread; anything slow here delays input and the pointer.
+            let started = Instant::now();
+            let label = format!("{command:?}");
+            let short: String = label.chars().take(60).collect();
+            if std::env::var_os("APPLE_WALLPAPER_DEBUG").is_some() {
+                note(log, &format!("CMD {short}"));
+            }
             match command {
                 Command::Open {
                     path,
@@ -654,6 +662,10 @@ impl Host {
                     let _ = store.save(self.state_dir.join("state.ini"));
                 }
                 Command::Shutdown => {}
+            }
+            let spent = started.elapsed().as_millis();
+            if spent >= 250 {
+                note(log, &format!("SLOW {spent} ms {short}"));
             }
         }
     }
@@ -1007,7 +1019,7 @@ fn run(
     };
 
     let initial = engine.start(&host.host_state());
-    host.apply(initial);
+    host.apply(initial, &mut log_file);
     host.announce_ready();
     let mut last = Instant::now();
 
@@ -1018,7 +1030,7 @@ fn run(
 
         if host.saver_requested() {
             let commands = engine.control(ControlCommand::Enter);
-            host.apply(commands);
+            host.apply(commands, &mut log_file);
         }
 
         loop {
@@ -1026,7 +1038,7 @@ fn run(
                 Ok(ControlCommand::Quit) => engine.stop(),
                 Ok(command) => {
                     let commands = engine.control(command);
-                    host.apply(commands);
+                    host.apply(commands, &mut log_file);
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => engine.stop(),
@@ -1039,14 +1051,14 @@ fn run(
             .unwrap_or_default();
         for event in pending {
             let commands = engine.handle(event);
-            host.apply(commands);
+            host.apply(commands, &mut log_file);
         }
 
         let dt = last.elapsed().as_secs_f64() * 1000.0;
         last = Instant::now();
         let state = host.host_state();
         let commands = engine.tick(dt, &state);
-        host.apply(commands);
+        host.apply(commands, &mut log_file);
         host.advance_pending();
         host.poll_devices();
         if let Some(text) = host.maintain(&config) {
@@ -1071,7 +1083,8 @@ fn run(
         let snapshot = engine.status(&state);
         // A slow line makes "the clip runs too fast" and "the clip stalls" look
         // alike; the saver writes the media clock next to the wall clock.
-        if (snapshot.saver_active || debug_frames) && frame_at.elapsed().as_secs() >= 5 {
+        let frame_every = if debug_frames { 1 } else { 5 };
+        if (snapshot.saver_active || debug_frames) && frame_at.elapsed().as_secs() >= frame_every {
             frame_at = Instant::now();
             if let Some(file) = log_file.as_mut() {
                 use std::io::Write;

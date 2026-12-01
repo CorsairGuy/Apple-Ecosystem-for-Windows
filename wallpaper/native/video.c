@@ -33,7 +33,13 @@ struct Video {
   Slot slots[VIDEO_SLOTS];
   int active;
   int loop;
-  int instant_rate_ok;
+  gint instant_rate_ok;
+  /* A rate asked for before the pipeline plays is kept here: a seek into a
+   * READY pipeline with a live source waits for the network and blocked the
+   * caller for seconds. The rate is kept in thousandths so both the window
+   * thread and the rate thread can read it without a lock. */
+  gint pending_rate_ok;
+  gint pending_rate_milli;
   char error[512];
 };
 
@@ -131,7 +137,10 @@ Video *video_new(HWND window, char *error, int error_cap) {
     if (error) snprintf(error, error_cap, "no video sink available");
     return NULL;
   }
-  g_object_set(v->sink, "force-aspect-ratio", TRUE, NULL);
+  /* Frames are scheduled by their PTS against the pipeline clock, never by
+   * how often the monitor presents: the clip speed must not follow the
+   * refresh rate. */
+  g_object_set(v->sink, "force-aspect-ratio", TRUE, "sync", TRUE, NULL);
 
   v->pipeline = gst_pipeline_new("pipeline");
   if (!v->pipeline) {
@@ -142,6 +151,7 @@ Video *video_new(HWND window, char *error, int error_cap) {
     if (error) snprintf(error, error_cap, "no pipeline");
     return NULL;
   }
+  gst_pipeline_use_clock(GST_PIPELINE(v->pipeline), gst_system_clock_obtain());
   gst_bin_add_many(GST_BIN(v->pipeline), v->mix, v->sink, NULL);
   if (!gst_element_link(v->mix, v->sink)) {
     if (error) snprintf(error, error_cap, "cannot link the compositor");
@@ -152,7 +162,7 @@ Video *video_new(HWND window, char *error, int error_cap) {
   }
   gst_video_overlay_set_window_handle(GST_VIDEO_OVERLAY(v->sink),
                                      (guintptr)window);
-  v->instant_rate_ok = 1;
+  g_atomic_int_set(&v->instant_rate_ok, 1);
   return v;
 }
 
@@ -358,24 +368,35 @@ int video_pause(Video *v) {
 
 /* Instant rate change (GStreamer 1.18+) re-times the running pipeline: no
  * flush, no seek, the next frames are simply scheduled later. */
-int video_set_rate(Video *v, double rate) {
-  if (!v || !v->pipeline) return 0;
-  if (rate <= 0.0) return video_pause(v);
-  if (v->instant_rate_ok) {
+static int apply_rate(Video *v, double rate) {
+  if (g_atomic_int_get(&v->instant_rate_ok)) {
     gboolean ok = gst_element_seek(
         v->pipeline, rate, GST_FORMAT_TIME,
         GST_SEEK_FLAG_INSTANT_RATE_CHANGE | GST_SEEK_FLAG_NONE,
         GST_SEEK_TYPE_NONE, GST_CLOCK_TIME_NONE, GST_SEEK_TYPE_NONE, -1);
     if (ok) return 1;
-    v->instant_rate_ok = 0;
+    g_atomic_int_set(&v->instant_rate_ok, 0);
   }
-  gint64 position = 0;
-  gst_element_query_position(v->pipeline, GST_FORMAT_TIME, &position);
-  if (position < 0) position = 0;
-  return gst_element_seek(v->pipeline, rate, GST_FORMAT_TIME, GST_SEEK_FLAG_NONE,
-                          GST_SEEK_TYPE_SET, position, GST_SEEK_TYPE_NONE, -1)
-             ? 1
-             : 0;
+  /* No seek fallback: a rate seek without ACCURATE lands on a keyframe and
+   * skips content, which looks like the clip is running fast. Playing at the
+   * normal rate is better than jumping forward. */
+  return 0;
+}
+
+int video_set_rate(Video *v, double rate) {
+  if (!v || !v->pipeline) return 0;
+  if (rate <= 0.0) {
+    g_atomic_int_set(&v->pending_rate_ok, 0);
+    return video_pause(v);
+  }
+  if (GST_STATE(v->pipeline) != GST_STATE_PLAYING ||
+      GST_STATE_NEXT(v->pipeline) != GST_STATE_PLAYING) {
+    g_atomic_int_set(&v->pending_rate_milli, (gint)(rate * 1000.0));
+    g_atomic_int_set(&v->pending_rate_ok, 1);
+    return 1;
+  }
+  g_atomic_int_set(&v->pending_rate_ok, 0);
+  return apply_rate(v, rate);
 }
 
 double video_slot_frame_ms(const Video *v, int slot) {
@@ -449,6 +470,13 @@ int video_take_eos(Video *v, int slot) {
 
 int video_pump(Video *v) {
   if (!v || !v->pipeline) return 0;
+  if (g_atomic_int_get(&v->pending_rate_ok) &&
+      GST_STATE(v->pipeline) == GST_STATE_PLAYING &&
+      GST_STATE_NEXT(v->pipeline) == GST_STATE_PLAYING) {
+    double rate = (double)g_atomic_int_get(&v->pending_rate_milli) / 1000.0;
+    g_atomic_int_set(&v->pending_rate_ok, 0);
+    apply_rate(v, rate);
+  }
   GstBus *bus = gst_element_get_bus(v->pipeline);
   if (!bus) return 0;
   for (;;) {

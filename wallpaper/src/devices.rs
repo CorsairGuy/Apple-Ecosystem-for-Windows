@@ -8,6 +8,10 @@
 use std::ffi::{c_char, c_double, c_int, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
 use std::ptr;
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::HWND;
 
@@ -125,9 +129,62 @@ fn c_path(path: &Path) -> CString {
 /// One two-slot video surface for a display window.
 pub struct Video {
     raw: *mut VideoOpaque,
+    rates: Option<RateChannel>,
 }
 
 unsafe impl Send for Video {}
+
+/// Rate changes are applied on their own thread: an instant-rate seek waits for
+/// the demuxer, and on a live HTTP source that wait used to freeze the window
+/// thread, the pointer and every input event with it.
+struct RateChannel {
+    latest: Arc<Mutex<Option<f64>>>,
+    wake: Sender<()>,
+    join: Option<JoinHandle<()>>,
+}
+
+struct RawVideo(*mut VideoOpaque);
+
+unsafe impl Send for RawVideo {}
+
+impl RawVideo {
+    /// A method, not a field read: a closure that touched `handle.0` directly
+    /// would capture the raw pointer and lose this `Send` impl.
+    unsafe fn apply(&self, rate: f64) {
+        video_set_rate(self.0, rate);
+    }
+}
+
+fn rate_worker(raw: *mut VideoOpaque) -> RateChannel {
+    let latest = Arc::new(Mutex::new(None::<f64>));
+    let (wake, waiting) = mpsc::channel::<()>();
+    let shared = Arc::clone(&latest);
+    let handle = RawVideo(raw);
+    let join = std::thread::Builder::new()
+        .name("wallpaper-rate".to_string())
+        .spawn(move || {
+            for _ in waiting.iter() {
+                loop {
+                    let next = shared.lock().ok().and_then(|mut slot| slot.take());
+                    let Some(rate) = next else { break };
+                    unsafe { handle.apply(rate) };
+                    let more = shared
+                        .lock()
+                        .map(|slot| slot.is_some())
+                        .unwrap_or(false);
+                    if !more {
+                        break;
+                    }
+                }
+            }
+        })
+        .ok();
+    RateChannel {
+        latest,
+        wake,
+        join,
+    }
+}
 
 impl Video {
     pub fn new(window: HWND) -> Result<Video, String> {
@@ -142,7 +199,10 @@ impl Video {
         if raw.is_null() {
             return Err(non_empty(error_text(&error), "no video sink available"));
         }
-        Ok(Video { raw })
+        Ok(Video {
+            raw,
+            rates: Some(rate_worker(raw)),
+        })
     }
 
     pub fn open(&mut self, slot: u8, path: &Path, align: bool) -> Result<(), String> {
@@ -181,6 +241,13 @@ impl Video {
     }
 
     pub fn set_rate(&mut self, rate: f64) {
+        if let Some(channel) = self.rates.as_ref() {
+            if let Ok(mut slot) = channel.latest.lock() {
+                *slot = Some(rate);
+            }
+            let _ = channel.wake.send(());
+            return;
+        }
         unsafe { video_set_rate(self.raw, rate) };
     }
 
@@ -246,7 +313,28 @@ impl Video {
 
 impl Drop for Video {
     fn drop(&mut self) {
-        unsafe { video_free(self.raw) }
+        let mut free = true;
+        if let Some(channel) = self.rates.take() {
+            drop(channel.wake);
+            if let Some(join) = channel.join {
+                let deadline = Instant::now() + Duration::from_millis(300);
+                while !join.is_finished() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                if join.is_finished() {
+                    let _ = join.join();
+                } else {
+                    // A seek is still waiting inside GStreamer: keep both the
+                    // thread and the pipeline alive instead of freeing memory
+                    // under it. The process is shutting down or rebuilding.
+                    std::mem::forget(join);
+                    free = false;
+                }
+            }
+        }
+        if free {
+            unsafe { video_free(self.raw) }
+        }
     }
 }
 
