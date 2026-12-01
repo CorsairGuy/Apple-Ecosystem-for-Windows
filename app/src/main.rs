@@ -16,17 +16,19 @@ use wallpaper_core::control::ControlCommand;
 use wallpaper_core::session::Mode;
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
     NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, PostMessageW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SetForegroundWindow, SetTimer, TrackPopupMenu, TranslateMessage, HICON,
-    HMENU, MF_GRAYED, MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, WNDCLASSW,
+    DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, PostMessageW, PostQuitMessage,
+    RegisterClassW, RegisterWindowMessageW, SendMessageW, SetForegroundWindow, SetTimer,
+    TrackPopupMenu, TranslateMessage, HICON, HMENU, MF_GRAYED, MF_STRING, MSG, TPM_BOTTOMALIGN,
+    TPM_RIGHTBUTTON, WNDCLASSW,
 };
 
 use config::Config;
@@ -151,6 +153,12 @@ fn main() {
         std::process::exit(self_test(&config));
     }
 
+    // One process per session: a second copy would add a second tray icon and
+    // fight for the AirPlay port and the wallpaper layer.
+    if running_instance() {
+        return;
+    }
+
     let _ = APP.set(Mutex::new(App {
         config,
         config_path: config_path.clone(),
@@ -235,6 +243,37 @@ fn main() {
     if let Some(mut airplay) = app().lock().expect("app lock").airplay.take() {
         airplay.stop();
     }
+}
+
+/// Claims the session's single-instance name. When another copy already holds
+/// it, that copy is asked to show its settings window and this one exits.
+fn running_instance() -> bool {
+    let name = wide("Local\\AppleEcosystem.SingleInstance");
+    let mutex = unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())) };
+    // windows-rs reports the last error as a `Result`; a named mutex that
+    // already exists succeeds and leaves ERROR_ALREADY_EXISTS behind.
+    let taken = unsafe { GetLastError() }
+        .err()
+        .map(|error| (error.code().0 as u32 & 0xFFFF) == ERROR_ALREADY_EXISTS.0)
+        .unwrap_or(false);
+    if !taken {
+        // Held for the rest of the process's life; release on exit is implicit.
+        std::mem::forget(mutex);
+        return false;
+    }
+    // The other copy may still be creating its window at logon.
+    let class = wide(TRAY_CLASS);
+    for _ in 0..30 {
+        let window = unsafe { FindWindowW(PCWSTR(class.as_ptr()), PCWSTR::null()) };
+        if window.0 != 0 {
+            unsafe {
+                let _ = SendMessageW(window, WM_COMMAND, WPARAM(1), LPARAM(0));
+            }
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    true
 }
 
 pub(crate) fn restart_host() {
