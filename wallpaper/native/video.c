@@ -449,6 +449,14 @@ int video_pump(Video *v) {
 
 const char *video_error(Video *v) { return v ? v->error : ""; }
 
+/* 0 NULL, 1 READY, 2 PAUSED, 3 PLAYING; negative when there is no pipeline.
+ * A clip that opened but never presented a frame is stuck in PAUSED, and the
+ * state is what tells that apart from a decode that produced nothing. */
+int video_state(const Video *v) {
+  if (!v || !v->pipeline) return -1;
+  return (int)GST_STATE(v->pipeline);
+}
+
 void video_set_loop(Video *v, int loop) {
   if (v) v->loop = loop;
 }

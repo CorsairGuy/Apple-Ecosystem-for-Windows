@@ -10,7 +10,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowW, GetWindowTextLengthW,
     GetWindowTextW, IsWindow, RegisterClassW, SetForegroundWindow, SetTimer, SetWindowTextW,
-    ShowWindow, HMENU, SW_SHOW, WNDCLASSW, WS_BORDER, WS_CHILD, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    ShowWindow, HMENU, SW_SHOW, WNDCLASSW, WS_BORDER, WS_CHILD, WS_CLIPCHILDREN,
+    WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 use crate::config::Config;
@@ -86,7 +87,7 @@ pub fn show() {
             Default::default(),
             PCWSTR(class_name.as_ptr()),
             PCWSTR(title.as_ptr()),
-            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN,
             220,
             160,
             680,
@@ -114,7 +115,8 @@ pub fn refresh_status(hwnd: HWND) {
     let status = current_status();
     let target =
         unsafe { windows::Win32::UI::WindowsAndMessaging::GetDlgItem(hwnd, ID_STATUS as i32) };
-    if target.0 != 0 {
+    // Rewriting an unchanged label repaints it every second for nothing.
+    if target.0 != 0 && text_of(target) != status {
         set_text(target, &status);
     }
 }

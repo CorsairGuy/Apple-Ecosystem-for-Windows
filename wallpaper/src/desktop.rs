@@ -21,7 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, FindWindowExW, FindWindowW, GetClassNameW, GetForegroundWindow, GetParent,
     GetWindow, GetWindowLongPtrW, GetWindowRect, IsWindow, RegisterClassW, SendMessageTimeoutW,
     SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_STYLE, GW_CHILD, GW_HWNDFIRST,
-    GW_HWNDNEXT, HMENU, HWND_TOP, HWND_TOPMOST, SMTO_NORMAL, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+    GW_HWNDNEXT, HCURSOR, HMENU, HWND_TOP, HWND_TOPMOST, SMTO_NORMAL, SWP_NOACTIVATE, SWP_SHOWWINDOW,
     SW_HIDE, SW_SHOWNOACTIVATE, WNDCLASSW, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
@@ -347,12 +347,24 @@ pub fn enumerate_monitors(primary_only: bool) -> Vec<MonitorRect> {
     sink.list
 }
 
-pub fn show_cursor(show: bool) {
+/// Hides the pointer for the saver surface only. `ShowCursor` keeps one
+/// counter for the whole thread, and this thread owns the desktop wallpaper
+/// windows: a negative counter stays behind after the saver leaves and takes
+/// the desktop pointer with it. The surface handles `WM_SETCURSOR` instead.
+pub fn hide_cursor_on(hwnd: HWND, hide: bool) {
+    if hwnd.0 == 0 {
+        return;
+    }
     unsafe {
-        if show {
-            while windows::Win32::UI::WindowsAndMessaging::ShowCursor(TRUE) < 0 {}
+        if hide {
+            windows::Win32::UI::WindowsAndMessaging::SetCursor(HCURSOR(0));
         } else {
-            while windows::Win32::UI::WindowsAndMessaging::ShowCursor(BOOL(0)) >= 0 {}
+            let arrow = windows::Win32::UI::WindowsAndMessaging::LoadCursorW(
+                HINSTANCE(0),
+                windows::Win32::UI::WindowsAndMessaging::IDC_ARROW,
+            )
+            .unwrap_or_default();
+            windows::Win32::UI::WindowsAndMessaging::SetCursor(arrow);
         }
     }
 }

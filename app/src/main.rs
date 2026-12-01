@@ -336,6 +336,8 @@ fn status_line(host: &HostHandle) -> String {
             if !status.current_item.is_empty() {
                 line.push_str(" · ");
                 line.push_str(&status.current_item);
+            } else if !status.day_mode && status.catalog_kind.is_empty() {
+                line.push_str(" · не настроено: укажите видео или каталог в настройках");
             }
             if !status.last_error.is_empty() {
                 line.push_str(" · ");

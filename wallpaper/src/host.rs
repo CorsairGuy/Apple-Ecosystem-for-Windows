@@ -6,6 +6,7 @@
 //! Explorer recovery.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
@@ -24,8 +25,8 @@ use windows::Win32::System::RemoteDesktop::{
 };
 use windows::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent, WaitForSingleObject};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, PeekMessageW, TranslateMessage, HMENU, MSG,
-    PM_REMOVE,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, PeekMessageW, SetCursor, TranslateMessage,
+    HCURSOR, HMENU, MSG, PM_REMOVE,
 };
 
 use crate::desktop;
@@ -43,6 +44,12 @@ const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
 const WTS_SESSION_LOCK: usize = 0x7;
 const WTS_SESSION_UNLOCK: usize = 0x8;
 const WM_INPUT_MESSAGES: [u32; 5] = [0x0200, 0x0201, 0x0204, 0x0100, 0x0104];
+const WM_SETCURSOR: u32 = 0x0020;
+
+/// The saver owns the screen and hides the pointer; the desktop layer must
+/// keep the shell's arrow, so the flag lives with the surface windows instead
+/// of in the process-wide `ShowCursor` counter.
+static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
 
 /// Configuration handed to a new host thread.
 #[derive(Clone, Debug)]
@@ -151,6 +158,15 @@ unsafe extern "system" fn surface_proc(
     if message == 0x0014 {
         // WM_ERASEBKGND: the decoder owns every pixel.
         return LRESULT(1);
+    }
+    if message == WM_SETCURSOR {
+        if CURSOR_HIDDEN.load(Ordering::Relaxed) {
+            unsafe {
+                SetCursor(HCURSOR(0));
+            }
+            return LRESULT(1);
+        }
+        return DefWindowProcW(hwnd, message, wparam, lparam);
     }
     DefWindowProcW(hwnd, message, wparam, lparam)
 }
@@ -325,6 +341,8 @@ struct Host {
     saver: bool,
     cursor_hidden: bool,
     awaiting: Option<u8>,
+    awaiting_since: Option<Instant>,
+    video_runnable_logged: bool,
     video_error: String,
     state_dir: PathBuf,
     enter_saver: HANDLE,
@@ -386,22 +404,31 @@ impl Host {
             return Err("no monitors were found".to_string());
         }
 
-        Ok(Host {
+        // A single item is revealed at once, like the prototype did: the D3D
+        // sink does not deliver frames to a hidden window, so waiting for the
+        // first one would keep the surface hidden for good. A catalog or day
+        // pack still waits, because their first pick takes time to prepare.
+        let deferred = !config.catalog.is_empty() || !config.day_manifest.as_os_str().is_empty();
+        let mut host = Host {
             instance,
             notify,
             worker,
             surfaces,
-            visible: false,
+            visible: !deferred && !config.item.is_empty(),
             saver: false,
             cursor_hidden: false,
             awaiting: None,
+            awaiting_since: None,
+            video_runnable_logged: false,
             video_error: String::new(),
             state_dir: config.state_dir.clone(),
             enter_saver,
             saver_active,
             host_ready,
             since_maintain: Instant::now(),
-        })
+        };
+        host.place_all();
+        Ok(host)
     }
 
     fn host_state(&self) -> HostState {
@@ -434,12 +461,33 @@ impl Host {
         }
     }
 
+    /// A surface revealed before its first frame has nothing to paint; when the
+    /// clip fails there is no reason to keep it over the desktop.
+    fn hide_if_blank(&mut self) {
+        if self.saver || !self.visible {
+            return;
+        }
+        let blank = self.surfaces.iter().all(|surface| {
+            surface
+                .video
+                .as_ref()
+                .map_or(true, |video| video.slot_frame_ms(0) <= 0.0)
+        });
+        if blank {
+            self.visible = false;
+            self.place_all();
+        }
+    }
+
     fn set_cursor(&mut self, show: bool) {
         if self.cursor_hidden == !show {
             return;
         }
-        desktop::show_cursor(show);
         self.cursor_hidden = !show;
+        CURSOR_HIDDEN.store(!show, Ordering::Relaxed);
+        for surface in &self.surfaces {
+            desktop::hide_cursor_on(surface.hwnd, !show && self.saver);
+        }
     }
 
     fn apply(&mut self, commands: Vec<Command>) {
@@ -462,6 +510,7 @@ impl Host {
                         Some(error) => {
                             self.awaiting = None;
                             self.video_error = error.clone();
+                            self.hide_if_blank();
                             push_event(Event::Failed(error));
                         }
                         None => push_event(Event::Opened {
@@ -613,7 +662,27 @@ impl Host {
             });
             if ready {
                 self.awaiting = None;
+                self.awaiting_since = None;
                 push_event(Event::FirstFrame { slot });
+            } else if let Some(since) = self.awaiting_since {
+                // A clip that opened but stays at PAUSED never paints; say so
+                // with the state instead of leaving a quiet black surface.
+                if since.elapsed() > Duration::from_secs(3) && !self.video_runnable_logged {
+                    self.video_runnable_logged = true;
+                    let states = self
+                        .surfaces
+                        .iter()
+                        .filter_map(|surface| surface.video.as_ref())
+                        .map(|video| video.state().to_string())
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    push_event(Event::Failed(format!(
+                        "the clip opened but presented no frame (pipeline state {states}; 0 null, 1 ready, 2 paused, 3 playing)"
+                    )));
+                }
+            } else {
+                self.awaiting_since = Some(Instant::now());
+                self.video_runnable_logged = false;
             }
         }
 
@@ -633,6 +702,9 @@ impl Host {
         }
         if eos {
             push_event(Event::Eos);
+        }
+        if !failures.is_empty() {
+            self.hide_if_blank();
         }
         for error in failures {
             self.video_error = error.clone();
