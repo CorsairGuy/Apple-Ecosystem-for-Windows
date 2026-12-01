@@ -7,7 +7,7 @@ mod icon;
 mod settings;
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use apple_airplay::receiver::{self_test as receiver_self_test, AirplayConfig, AirplayHandle};
@@ -25,8 +25,8 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, GetCursorPos, GetMessageW, PostMessageW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SetForegroundWindow, SetTimer, TrackPopupMenu, TranslateMessage, HMENU,
-    MF_GRAYED, MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, WNDCLASSW,
+    RegisterWindowMessageW, SetForegroundWindow, SetTimer, TrackPopupMenu, TranslateMessage, HICON,
+    HMENU, MF_GRAYED, MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, WNDCLASSW,
 };
 
 use config::Config;
@@ -44,6 +44,10 @@ pub struct App {
 
 static APP: OnceLock<Mutex<App>> = OnceLock::new();
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+/// The theme the current tray glyph was drawn for; `u32::MAX` before the first
+/// icon exists.
+static TRAY_LIGHT: AtomicU32 = AtomicU32::new(u32::MAX);
+static TRAY_ICON: AtomicIsize = AtomicIsize::new(0);
 
 pub fn app() -> &'static Mutex<App> {
     APP.get().expect("application state is initialized first")
@@ -55,6 +59,7 @@ const WM_COMMAND: u32 = 0x0111;
 const WM_DESTROY: u32 = 0x0002;
 const WM_CLOSE: u32 = 0x0010;
 const WM_TIMER: u32 = 0x0113;
+const WM_SETTINGCHANGE: u32 = 0x001A;
 const WM_RBUTTONUP: usize = 0x0205;
 const WM_LBUTTONUP: usize = 0x0202;
 const WM_LBUTTONDBLCLK: usize = 0x0203;
@@ -371,19 +376,52 @@ fn copy_tip(icon: &mut NOTIFYICONDATAW, text: &str) {
 }
 
 fn add_icon(tray: HWND) {
-    let icon = icon::apple_icon();
+    let light = icon::taskbar_uses_light_theme();
+    let handle = icon::apple_icon(light);
     let mut data = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: tray,
         uID: 1,
         uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
         uCallbackMessage: WM_TRAY,
-        hIcon: icon,
+        hIcon: handle,
         ..Default::default()
     };
     copy_tip(&mut data, "Apple Ecosystem");
     unsafe {
         let _ = Shell_NotifyIconW(NIM_ADD, &data);
+    }
+    TRAY_LIGHT.store(light as u32, Ordering::Relaxed);
+    keep_icon(handle);
+}
+
+/// Redraws the glyph when the taskbar switches between its light and dark
+/// themes; the notification area keeps drawing the handle it was given, so the
+/// shell is told about the new one.
+fn sync_icon(tray: HWND) {
+    let light = icon::taskbar_uses_light_theme();
+    if TRAY_LIGHT.swap(light as u32, Ordering::Relaxed) == light as u32 {
+        return;
+    }
+    let handle = icon::apple_icon(light);
+    let data = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: tray,
+        uID: 1,
+        uFlags: NIF_ICON,
+        hIcon: handle,
+        ..Default::default()
+    };
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
+    }
+    keep_icon(handle);
+}
+
+fn keep_icon(handle: HICON) {
+    let previous = TRAY_ICON.swap(handle.0, Ordering::Relaxed);
+    if previous != 0 {
+        icon::release(HICON(previous));
     }
 }
 
@@ -397,6 +435,7 @@ fn remove_icon(tray: HWND) {
     unsafe {
         let _ = Shell_NotifyIconW(NIM_DELETE, &data);
     }
+    keep_icon(HICON(0));
 }
 
 fn show_menu(tray: HWND) {
@@ -470,6 +509,11 @@ unsafe extern "system" fn tray_proc(
         }
         WM_TIMER => {
             update_tooltip();
+            sync_icon(hwnd);
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE => {
+            sync_icon(hwnd);
             LRESULT(0)
         }
         WM_CLOSE => {
