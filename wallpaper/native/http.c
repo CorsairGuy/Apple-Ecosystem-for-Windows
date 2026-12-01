@@ -13,10 +13,69 @@
 
 #pragma comment(lib, "winhttp.lib")
 #pragma comment(lib, "crypt32.lib")
+#pragma comment(lib, "advapi32.lib")
 
 static char g_cert_issuer[256];
 
 const char *http_last_cert_issuer(void) { return g_cert_issuer; }
+
+/* The browser's proxy, not WinHTTP's: a filtered network often reaches Apple's
+ * CDN only that way, and WinHTTP's own configuration is normally empty. Reads
+ * HKCU Internet Settings, picks the http(s) entry of "http=a;https=b" and drops
+ * a scheme the caller may have written. */
+static void system_proxy(wchar_t *server, int cap) {
+  server[0] = 0;
+  HKEY key;
+  if (RegOpenKeyExW(
+          HKEY_CURRENT_USER,
+          L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings", 0,
+          KEY_QUERY_VALUE, &key) != ERROR_SUCCESS)
+    return;
+  DWORD enabled = 0, type = 0, size = sizeof enabled;
+  if (RegQueryValueExW(key, L"ProxyEnable", NULL, &type, (LPBYTE)&enabled,
+                       &size) != ERROR_SUCCESS ||
+      !enabled) {
+    RegCloseKey(key);
+    return;
+  }
+  wchar_t raw[512] = {0};
+  type = 0;
+  size = sizeof raw - sizeof(wchar_t);
+  if (RegQueryValueExW(key, L"ProxyServer", NULL, &type, (LPBYTE)raw, &size) !=
+          ERROR_SUCCESS ||
+      type != REG_SZ) {
+    RegCloseKey(key);
+    return;
+  }
+  RegCloseKey(key);
+
+  const wchar_t *value = raw;
+  if (wcschr(raw, L'=')) {
+    value = NULL;
+    for (const wchar_t *entry = raw; entry && *entry;) {
+      const wchar_t *equals = wcschr(entry, L'=');
+      const wchar_t *end = wcschr(entry, L';');
+      if (equals && (!end || equals < end)) {
+        size_t name = (size_t)(equals - entry);
+        if ((name == 4 && !_wcsnicmp(entry, L"http", 4)) ||
+            (name == 5 && !_wcsnicmp(entry, L"https", 5))) {
+          value = equals + 1;
+          break;
+        }
+      }
+      entry = end ? end + 1 : NULL;
+    }
+    if (!value) return;
+  }
+  size_t length = 0;
+  while (value[length] && value[length] != L';' && length < (size_t)cap - 1)
+    length++;
+  memcpy(server, value, length * sizeof(wchar_t));
+  server[length] = 0;
+  if (!_wcsnicmp(server, L"http://", 7))
+    memmove(server, server + 7,
+            (wcslen(server + 7) + 1) * sizeof(wchar_t));
+}
 
 static int is_apple_host(const wchar_t *host) {
   size_t length = wcslen(host);
@@ -111,9 +170,14 @@ static int open_request(const wchar_t *url, int allow_apple_ca,
     return 0;
   }
   memset(out, 0, sizeof *out);
+  wchar_t server[512];
+  system_proxy(server, 512);
+  int named = server[0] != 0;
   out->session = WinHttpOpen(L"wallpaper-engine/0.2",
-                             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                             WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+                             named ? WINHTTP_ACCESS_TYPE_NAMED_PROXY
+                                   : WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                             named ? server : WINHTTP_NO_PROXY_NAME,
+                             WINHTTP_NO_PROXY_BYPASS, 0);
   if (!out->session) {
     snprintf(error, error_cap, "WinHttpOpen failed (%lu)", GetLastError());
     return 0;
@@ -267,6 +331,59 @@ int http_download(const char *url, const char *destination,
   if (checksum) g_checksum_free(checksum);
   if (progress) progress(user, received, total > 0 ? total : received);
   return 1;
+}
+
+/* A body read straight from the socket. The cache writes the chunks as they
+ * arrive, so the transfer does not need a second file of the same size. */
+typedef struct {
+  http_handles handles;
+  double total;
+} http_stream;
+
+void *http_stream_open(const char *url, char *error, int error_cap) {
+  if (error && error_cap) error[0] = '\0';
+  wchar_t wide[2048];
+  MultiByteToWideChar(CP_UTF8, 0, url, -1, wide, 2048);
+  http_stream *stream = calloc(1, sizeof *stream);
+  if (!stream) {
+    snprintf(error, error_cap, "out of memory");
+    return NULL;
+  }
+  if (!open_request(wide, 0, &stream->handles, error, error_cap)) {
+    char first[512];
+    snprintf(first, sizeof first, "%s", error ? error : "request failed");
+    if (!open_request(wide, 1, &stream->handles, error, error_cap)) {
+      snprintf(error, error_cap, "%s; retry: %s", first, error ? error : "?");
+      free(stream);
+      return NULL;
+    }
+  }
+  stream->total = content_length(stream->handles.request);
+  return stream;
+}
+
+double http_stream_total(void *handle) {
+  http_stream *stream = handle;
+  return stream ? stream->total : 0.0;
+}
+
+int http_stream_read(void *handle, void *buffer, int capacity, char *error,
+                     int error_cap) {
+  http_stream *stream = handle;
+  if (!stream) return -1;
+  DWORD read = 0;
+  if (!WinHttpReadData(stream->handles.request, buffer, (DWORD)capacity, &read)) {
+    snprintf(error, error_cap, "read failed (%lu)", GetLastError());
+    return -1;
+  }
+  return (int)read;
+}
+
+void http_stream_close(void *handle) {
+  http_stream *stream = handle;
+  if (!stream) return;
+  close_handles(&stream->handles);
+  free(stream);
 }
 
 int http_fetch(const char *url, char **out, int *out_size, char *error,

@@ -225,14 +225,20 @@ int video_open(Video *v, int slot, const char *path, int align,
   }
 
   /* A file:// URI with forward slashes and a drive letter. A relative path
-   * must be resolved first, otherwise GStreamer reads it as /assets/... */
-  char absolute[2048];
-  if (!GetFullPathNameA(path, sizeof absolute, absolute, NULL))
-    snprintf(absolute, sizeof absolute, "%s", path);
+   * must be resolved first, otherwise GStreamer reads it as /assets/... A
+   * catalog clip arrives as an http(s) URL and is played as it is: the source
+   * streams it into memory instead of reading a file. */
   char uri[2100];
-  snprintf(uri, sizeof uri, "file:///%s", absolute);
-  for (char *c = uri + 8; *c; c++)
-    if (*c == '\\') *c = '/';
+  if (!strncmp(path, "http://", 7) || !strncmp(path, "https://", 8)) {
+    snprintf(uri, sizeof uri, "%s", path);
+  } else {
+    char absolute[2048];
+    if (!GetFullPathNameA(path, sizeof absolute, absolute, NULL))
+      snprintf(absolute, sizeof absolute, "%s", path);
+    snprintf(uri, sizeof uri, "file:///%s", absolute);
+    for (char *c = uri + 8; *c; c++)
+      if (*c == '\\') *c = '/';
+  }
 
   GstCaps *video_caps = gst_caps_from_string("video/x-raw(ANY)");
   g_object_set(s->source, "uri", uri, "caps", video_caps, NULL);

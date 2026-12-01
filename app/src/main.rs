@@ -68,8 +68,82 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// libsoup, the source behind GStreamer's remote playback, reads its proxy from
+/// the environment rather than from WinHTTP, so the browser's proxy is copied
+/// there once, before any pipeline starts.
+fn share_proxy_with_gstreamer() {
+    let Some(server) = system_proxy() else {
+        return;
+    };
+    let url = format!("http://{server}");
+    for name in ["http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"] {
+        std::env::set_var(name, &url);
+    }
+}
+
+/// The browser's proxy from HKCU Internet Settings, honouring the
+/// `http=host:port;https=host:port` form.
+fn system_proxy() -> Option<String> {
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RRF_RT_REG_SZ};
+
+    let enabled = |key: PCWSTR, name: PCWSTR| -> bool {
+        let mut value = 0u32;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        let result = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                key,
+                name,
+                RRF_RT_REG_DWORD,
+                None,
+                Some((&mut value as *mut u32).cast()),
+                Some(&mut size),
+            )
+        };
+        result.is_ok() && value == 1
+    };
+
+    let key = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings");
+    if !enabled(PCWSTR(key.as_ptr()), PCWSTR(wide("ProxyEnable").as_ptr())) {
+        return None;
+    }
+    let name = wide("ProxyServer");
+    let mut buffer = [0u16; 512];
+    let mut size = std::mem::size_of_val(&buffer) as u32;
+    let result = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(key.as_ptr()),
+            PCWSTR(name.as_ptr()),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buffer.as_mut_ptr().cast()),
+            Some(&mut size),
+        )
+    };
+    if result.is_err() {
+        return None;
+    }
+    let raw: String = buffer
+        .iter()
+        .take_while(|value| **value != 0)
+        .map(|value| char::from_u32(*value as u32).unwrap_or(' '))
+        .collect();
+    let entry = raw
+        .split(';')
+        .find_map(|part| match part.split_once('=') {
+            Some((scheme, server)) if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") => Some(server),
+            Some(_) => None,
+            None => Some(part),
+        })?
+        .trim();
+    let entry = entry.trim_start_matches("http://").trim_start_matches("https://");
+    (!entry.is_empty()).then(|| entry.to_string())
+}
+
 fn main() {
     init_logs();
+    share_proxy_with_gstreamer();
     let config_path = config::default_path();
     let config = Config::load(&config_path);
 

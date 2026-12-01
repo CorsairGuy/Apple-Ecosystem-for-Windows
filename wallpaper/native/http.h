@@ -29,6 +29,20 @@ int http_download(const char *url, const char *destination,
 int http_fetch(const char *url, char **out, int *out_size, char *error,
                   int error_cap);
 
+/* Reads a body in place instead of staging it on disk first: the caller copies
+ * the chunks into its own cache file, so a transfer needs room for itself once.
+ * NULL on failure. */
+void *http_stream_open(const char *url, char *error, int error_cap);
+
+/* Content-Length, 0 when the server did not send one. */
+double http_stream_total(void *stream);
+
+/* Bytes read, 0 at the end of the body, -1 on failure. */
+int http_stream_read(void *stream, void *buffer, int capacity, char *error,
+                     int error_cap);
+
+void http_stream_close(void *stream);
+
 const char *http_last_cert_issuer(void);
 
 #ifdef __cplusplus

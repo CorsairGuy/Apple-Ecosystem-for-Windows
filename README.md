@@ -70,6 +70,15 @@ bash airplay/native/build.sh
    `state_dir`, `cache_dir`, `cache_limit_mb`, `prefetch`, `primary_only`,
    `offline`. Ключи AirPlay: `airplay_enabled`, `airplay_port`,
    `airplay_audio` (WASAPI device id или `default`).
+
+   Если `item`, `catalog` и `day_manifest` пусты, обои берут ролики Apple
+   (`https://sylvan.apple.com/Aerials/resources-16.tar`, каталог tvOS 16) и
+   играют их потоком прямо с CDN, как приставка: клип не скачивается, в
+   `state_dir\cache` остаётся только манифест (~2 МБ). Манифест
+   берётся по HTTPS с проверкой издателя Apple. Загрузчик и GStreamer ходят
+   через системный прокси Windows (`HKCU\...\Internet Settings`), если он
+   включён. Свои каталоги по-прежнему скачиваются в кэш и проверяются по SHA-256;
+   локальный `item` перекрывает каталог.
 3. Заставка: скопируйте `saver.exe` как `wallpaper.scr` и выберите его в
    параметрах экрана. `.scr` не рисует сам — он поднимает событие
    `Local\WallpaperEnterSaver`, ждёт `Local\WallpaperSaverActive` и выходит,

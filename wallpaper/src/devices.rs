@@ -53,6 +53,17 @@ extern "C" {
     pub fn video_set_loop(video: *mut VideoOpaque, looping: c_int);
     pub fn video_state(video: *const VideoOpaque) -> c_int;
 
+    pub fn http_stream_open(url: *const c_char, error: *mut c_char, cap: c_int) -> *mut c_void;
+    pub fn http_stream_total(stream: *mut c_void) -> c_double;
+    pub fn http_stream_read(
+        stream: *mut c_void,
+        buffer: *mut c_void,
+        capacity: c_int,
+        error: *mut c_char,
+        cap: c_int,
+    ) -> c_int;
+    pub fn http_stream_close(stream: *mut c_void);
+
     pub fn still_new(
         window: *mut c_void,
         width: c_int,
@@ -354,6 +365,53 @@ fn non_empty(value: String, fallback: &str) -> String {
         fallback.to_string()
     } else {
         value
+    }
+}
+
+/// A body read straight from WinHTTP. The core copies the chunks into its cache
+/// file itself, so nothing of the same size is staged on disk first.
+pub struct Stream {
+    raw: *mut c_void,
+}
+
+unsafe impl Send for Stream {}
+
+impl Stream {
+    pub fn open(url: &str) -> Result<Stream, String> {
+        let url = CString::new(url).map_err(|error| error.to_string())?;
+        let mut error = buffer(512);
+        let raw = unsafe { http_stream_open(url.as_ptr(), error.as_mut_ptr(), error.len() as c_int) };
+        if raw.is_null() {
+            return Err(non_empty(error_text(&error), "download failed"));
+        }
+        Ok(Stream { raw })
+    }
+
+    pub fn total(&self) -> f64 {
+        unsafe { http_stream_total(self.raw) }
+    }
+
+    pub fn read(&self, buffer: &mut [u8]) -> Result<usize, String> {
+        let mut error = self::buffer(512);
+        let read = unsafe {
+            http_stream_read(
+                self.raw,
+                buffer.as_mut_ptr().cast(),
+                buffer.len() as c_int,
+                error.as_mut_ptr(),
+                error.len() as c_int,
+            )
+        };
+        if read < 0 {
+            return Err(non_empty(error_text(&error), "read failed"));
+        }
+        Ok(read as usize)
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        unsafe { http_stream_close(self.raw) }
     }
 }
 

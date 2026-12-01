@@ -9,6 +9,11 @@ use std::path::{Path, PathBuf};
 use wallpaper_core::engine::EngineConfig;
 use wallpaper_core::session::Mode;
 
+/// Apple's own aerial catalog (tvOS 16): 114 clips, each with a 1080p H.264
+/// variant. It is the source an Apple TV uses, so a fresh install plays Apple's
+/// aerials without a local file.
+pub const APPLE_CATALOG: &str = "https://sylvan.apple.com/Aerials/resources-16.tar";
+
 #[derive(Clone, Debug)]
 pub struct Config {
     pub item: String,
@@ -155,6 +160,17 @@ impl Config {
     }
 
     pub fn engine(&self) -> EngineConfig {
+        // Nothing configured: take the clips from Apple's CDN, the way an Apple
+        // TV does, instead of waiting for a local file. A local item still wins,
+        // and an explicit catalog or day pack is used as it is.
+        let apple = self.catalog.is_empty()
+            && self.item.is_empty()
+            && self.day_manifest.is_empty();
+        let catalog = if apple {
+            APPLE_CATALOG.to_string()
+        } else {
+            self.catalog.clone()
+        };
         EngineConfig {
             item: self.item.clone(),
             saver_item: self.saver_item.clone(),
@@ -166,11 +182,14 @@ impl Config {
             idle_seconds: self.idle_seconds,
             primary_only: self.primary_only,
             state_dir: self.state_dir.clone(),
-            catalog: self.catalog.clone(),
+            catalog,
             cache_dir: self.cache_dir.clone(),
             cache_limit_mb: self.cache_limit_mb,
             prefetch: self.prefetch,
             offline: self.offline,
+            // Apple's clips are streamed from the CDN: a few hundred megabytes
+            // per aerial are never worth writing to the drive.
+            stream: apple,
             day_manifest: if self.day_manifest.is_empty() {
                 PathBuf::new()
             } else {

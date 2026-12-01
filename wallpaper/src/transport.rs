@@ -1,11 +1,8 @@
 //! The core's network transport, backed by the prototype's WinHTTP device.
 //!
-//! Catalogs are fetched into memory; videos are downloaded to a temp file and
-//! then streamed into the core, which keeps its SHA-256 and truncation checks.
-
-use std::fs::File;
-use std::io::Read;
-use std::path::PathBuf;
+//! Catalogs are fetched into memory; a video body is read straight from the
+//! socket into the core's cache file, so a clip is written to disk once and a
+//! transfer only needs room for its final size.
 
 use wallpaper_core::aerials::http::{Download, Transport};
 
@@ -20,46 +17,23 @@ impl Transport for HttpTransport {
     }
 
     fn open(&self, url: &str) -> Result<Box<dyn Download>, String> {
-        let path = devices::temp_path("body");
-        match devices::download_url(url, &path) {
-            Ok((sha, total)) => {
-                let file = File::open(&path)
-                    .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-                Ok(Box::new(FileDownload {
-                    file,
-                    path,
-                    total,
-                    sha,
-                }))
-            }
-            Err(error) => {
-                let _ = std::fs::remove_file(&path);
-                Err(error)
-            }
-        }
+        Ok(Box::new(StreamDownload {
+            stream: devices::Stream::open(url)?,
+        }))
     }
 }
 
-struct FileDownload {
-    file: File,
-    path: PathBuf,
-    total: u64,
-    sha: String,
+struct StreamDownload {
+    stream: devices::Stream,
 }
 
-impl Download for FileDownload {
+impl Download for StreamDownload {
     fn content_length(&self) -> Option<u64> {
-        Some(self.total)
+        let total = self.stream.total();
+        (total > 0.0).then_some(total as u64)
     }
 
     fn read(&mut self, buffer: &mut [u8]) -> Result<usize, String> {
-        self.file.read(buffer).map_err(|error| error.to_string())
-    }
-}
-
-impl Drop for FileDownload {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-        let _ = &self.sha;
+        self.stream.read(buffer)
     }
 }
