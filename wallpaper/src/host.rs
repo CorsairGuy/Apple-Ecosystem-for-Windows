@@ -6,7 +6,7 @@
 //! Explorer recovery.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
@@ -25,8 +25,8 @@ use windows::Win32::System::RemoteDesktop::{
 };
 use windows::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent, WaitForSingleObject};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, PeekMessageW, SetCursor, TranslateMessage,
-    HCURSOR, HMENU, MSG, PM_REMOVE,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessagePos, PeekMessageW, SetCursor,
+    TranslateMessage, HCURSOR, HMENU, MSG, PM_REMOVE,
 };
 
 use crate::desktop;
@@ -50,6 +50,11 @@ const WM_SETCURSOR: u32 = 0x0020;
 /// keep the shell's arrow, so the flag lives with the surface windows instead
 /// of in the process-wide `ShowCursor` counter.
 static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
+
+/// The screen position of the last pointer message. Showing the fullscreen
+/// surface under a still pointer makes Windows deliver a move at the same
+/// coordinates; without this the saver would leave the moment it appeared.
+static POINTER_POS: AtomicI64 = AtomicI64::new(i64::MIN);
 
 /// Configuration handed to a new host thread.
 #[derive(Clone, Debug)]
@@ -152,6 +157,15 @@ unsafe extern "system" fn surface_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     if WM_INPUT_MESSAGES.contains(&message) {
+        if message == 0x0200 {
+            let position = unsafe { GetMessagePos() };
+            let x = (position & 0xffff) as u16 as i16 as i64;
+            let y = ((position >> 16) & 0xffff) as u16 as i16 as i64;
+            let packed = (x << 32) | (y & 0xffff_ffff);
+            if POINTER_POS.swap(packed, Ordering::Relaxed) == packed {
+                return LRESULT(0);
+            }
+        }
         push_event(Event::Input);
         return LRESULT(0);
     }

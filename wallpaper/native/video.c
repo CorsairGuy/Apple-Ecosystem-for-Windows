@@ -33,13 +33,7 @@ struct Video {
   Slot slots[VIDEO_SLOTS];
   int active;
   int loop;
-  gint instant_rate_ok;
-  /* A rate asked for before the pipeline plays is kept here: a seek into a
-   * READY pipeline with a live source waits for the network and blocked the
-   * caller for seconds. The rate is kept in thousandths so both the window
-   * thread and the rate thread can read it without a lock. */
-  gint pending_rate_ok;
-  gint pending_rate_milli;
+
   char error[512];
 };
 
@@ -162,7 +156,6 @@ Video *video_new(HWND window, char *error, int error_cap) {
   }
   gst_video_overlay_set_window_handle(GST_VIDEO_OVERLAY(v->sink),
                                      (guintptr)window);
-  g_atomic_int_set(&v->instant_rate_ok, 1);
   return v;
 }
 
@@ -366,37 +359,15 @@ int video_pause(Video *v) {
          GST_STATE_CHANGE_FAILURE;
 }
 
-/* Instant rate change (GStreamer 1.18+) re-times the running pipeline: no
- * flush, no seek, the next frames are simply scheduled later. */
-static int apply_rate(Video *v, double rate) {
-  if (g_atomic_int_get(&v->instant_rate_ok)) {
-    gboolean ok = gst_element_seek(
-        v->pipeline, rate, GST_FORMAT_TIME,
-        GST_SEEK_FLAG_INSTANT_RATE_CHANGE | GST_SEEK_FLAG_NONE,
-        GST_SEEK_TYPE_NONE, GST_CLOCK_TIME_NONE, GST_SEEK_TYPE_NONE, -1);
-    if (ok) return 1;
-    g_atomic_int_set(&v->instant_rate_ok, 0);
-  }
-  /* No seek fallback: a rate seek without ACCURATE lands on a keyframe and
-   * skips content, which looks like the clip is running fast. Playing at the
-   * normal rate is better than jumping forward. */
-  return 0;
-}
-
+/* Playback speed is left at 1.0 on purpose. An instant-rate seek into this
+ * pipeline (d3d11compositor over a network source) leaves it waiting inside
+ * the seek and stops presenting frames: the window thread then looks hung, and
+ * the decode clock jumps to a later keyframe, which reads as the clip running
+ * fast. A pause is the only rate change that is safe here. */
 int video_set_rate(Video *v, double rate) {
   if (!v || !v->pipeline) return 0;
-  if (rate <= 0.0) {
-    g_atomic_int_set(&v->pending_rate_ok, 0);
-    return video_pause(v);
-  }
-  if (GST_STATE(v->pipeline) != GST_STATE_PLAYING ||
-      GST_STATE_NEXT(v->pipeline) != GST_STATE_PLAYING) {
-    g_atomic_int_set(&v->pending_rate_milli, (gint)(rate * 1000.0));
-    g_atomic_int_set(&v->pending_rate_ok, 1);
-    return 1;
-  }
-  g_atomic_int_set(&v->pending_rate_ok, 0);
-  return apply_rate(v, rate);
+  if (rate <= 0.0) return video_pause(v);
+  return 1;
 }
 
 double video_slot_frame_ms(const Video *v, int slot) {
@@ -470,13 +441,6 @@ int video_take_eos(Video *v, int slot) {
 
 int video_pump(Video *v) {
   if (!v || !v->pipeline) return 0;
-  if (g_atomic_int_get(&v->pending_rate_ok) &&
-      GST_STATE(v->pipeline) == GST_STATE_PLAYING &&
-      GST_STATE_NEXT(v->pipeline) == GST_STATE_PLAYING) {
-    double rate = (double)g_atomic_int_get(&v->pending_rate_milli) / 1000.0;
-    g_atomic_int_set(&v->pending_rate_ok, 0);
-    apply_rate(v, rate);
-  }
   GstBus *bus = gst_element_get_bus(v->pipeline);
   if (!bus) return 0;
   for (;;) {

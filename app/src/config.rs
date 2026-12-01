@@ -201,6 +201,10 @@ impl Config {
             prefetch: self.prefetch,
             offline: self.offline,
             stream: streaming,
+            // The pipeline cannot re-time itself without stalling, so the way
+            // out of the saver is a short settle and then a pause: input must
+            // give the desktop back at once.
+            decel_seconds: 0.3,
             day_manifest: if self.day_manifest.is_empty() {
                 PathBuf::new()
             } else {
