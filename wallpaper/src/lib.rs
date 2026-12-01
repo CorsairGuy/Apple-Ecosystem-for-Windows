@@ -7,6 +7,7 @@
 pub mod desktop;
 pub mod devices;
 pub mod host;
+pub mod memory;
 pub mod transport;
 
 pub use host::{HostHandle, HostOptions};

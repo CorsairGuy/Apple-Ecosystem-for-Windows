@@ -181,6 +181,9 @@ impl Config {
         } else {
             self.catalog.clone()
         };
+        // A remote catalog is never downloaded by the engine: the host buffers
+        // each clip in memory and plays it from there.
+        let streaming = apple || catalog.starts_with("http");
         EngineConfig {
             item: self.item.clone(),
             saver_item: self.saver_item.clone(),
@@ -197,9 +200,7 @@ impl Config {
             cache_limit_mb: self.cache_limit_mb,
             prefetch: self.prefetch,
             offline: self.offline,
-            // Apple's clips are streamed from the CDN: a few hundred megabytes
-            // per aerial are never worth writing to the drive.
-            stream: apple,
+            stream: streaming,
             day_manifest: if self.day_manifest.is_empty() {
                 PathBuf::new()
             } else {

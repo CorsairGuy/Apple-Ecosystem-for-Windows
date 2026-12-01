@@ -332,6 +332,22 @@ impl Surface {
     }
 }
 
+/// A clip the core asked for whose bytes are still being fetched into memory.
+/// The decoder is opened only once the whole file is there: opening it earlier
+/// gives a pipeline that never paints, which the core reports as a failure.
+enum Pending {
+    Open {
+        path: PathBuf,
+        position_ms: f64,
+        play: bool,
+        looping: bool,
+    },
+    Crossfade {
+        path: PathBuf,
+        slot: u8,
+    },
+}
+
 struct Host {
     instance: HINSTANCE,
     notify: HWND,
@@ -340,6 +356,7 @@ struct Host {
     visible: bool,
     saver: bool,
     cursor_hidden: bool,
+    pending: Option<Pending>,
     awaiting: Option<u8>,
     awaiting_since: Option<Instant>,
     video_runnable_logged: bool,
@@ -417,6 +434,7 @@ impl Host {
             visible: !deferred && !config.item.is_empty(),
             saver: false,
             cursor_hidden: false,
+            pending: None,
             awaiting: None,
             awaiting_since: None,
             video_runnable_logged: false,
@@ -499,38 +517,22 @@ impl Host {
                     play,
                     looping,
                 } => {
-                    self.awaiting = Some(0);
-                    let mut failure = None;
-                    for surface in &mut self.surfaces {
-                        if let Err(error) = surface.open_video(&path, position_ms, play, looping) {
-                            failure = Some(error);
-                        }
-                    }
-                    match failure {
-                        Some(error) => {
-                            self.awaiting = None;
-                            self.video_error = error.clone();
-                            self.hide_if_blank();
-                            push_event(Event::Failed(error));
-                        }
-                        None => push_event(Event::Opened {
-                            ok: true,
-                            error: String::new(),
-                        }),
+                    if self.still_downloading(&path) {
+                        self.pending = Some(Pending::Open {
+                            path,
+                            position_ms,
+                            play,
+                            looping,
+                        });
+                    } else {
+                        self.open_clip(path, position_ms, play, looping);
                     }
                 }
                 Command::Crossfade { path, slot, .. } => {
-                    self.awaiting = Some(slot);
-                    let mut failure = None;
-                    for surface in &mut self.surfaces {
-                        if let Err(error) = surface.crossfade(&path, slot) {
-                            failure = Some(error);
-                        }
-                    }
-                    if let Some(error) = failure {
-                        self.awaiting = None;
-                        self.video_error = error.clone();
-                        push_event(Event::Failed(error));
+                    if self.still_downloading(&path) {
+                        self.pending = Some(Pending::Crossfade { path, slot });
+                    } else {
+                        self.crossfade_clip(path, slot);
                     }
                 }
                 Command::CancelCrossfade { slot } => {
@@ -648,6 +650,80 @@ impl Host {
                 }
                 Command::Shutdown => {}
             }
+        }
+    }
+
+    /// Whether the clip has to be downloaded before the decoder may open it.
+    fn still_downloading(&self, path: &std::path::Path) -> bool {
+        if !crate::memory::is_remote(path) {
+            return false;
+        }
+        let url = path.to_string_lossy().to_string();
+        crate::memory::prefetch(&url);
+        crate::memory::state(&url) == crate::memory::Load::Downloading
+    }
+
+    /// Opens a clip on every surface: a catalog address comes from memory
+    /// through the loopback endpoint, a local file straight from the drive.
+    fn open_clip(&mut self, path: PathBuf, position_ms: f64, play: bool, looping: bool) {
+        let path = crate::memory::locate(&path);
+        self.awaiting = Some(0);
+        let mut failure = None;
+        for surface in &mut self.surfaces {
+            if let Err(error) = surface.open_video(&path, position_ms, play, looping) {
+                failure = Some(error);
+            }
+        }
+        match failure {
+            Some(error) => {
+                self.awaiting = None;
+                self.video_error = error.clone();
+                self.hide_if_blank();
+                push_event(Event::Failed(error));
+            }
+            None => push_event(Event::Opened {
+                ok: true,
+                error: String::new(),
+            }),
+        }
+    }
+
+    fn crossfade_clip(&mut self, path: PathBuf, slot: u8) {
+        let path = crate::memory::locate(&path);
+        self.awaiting = Some(slot);
+        let mut failure = None;
+        for surface in &mut self.surfaces {
+            if let Err(error) = surface.crossfade(&path, slot) {
+                failure = Some(error);
+            }
+        }
+        if let Some(error) = failure {
+            self.awaiting = None;
+            self.video_error = error.clone();
+            push_event(Event::Failed(error));
+        }
+    }
+
+    /// Starts a deferred open or cross-fade as soon as its clip is in memory.
+    fn advance_pending(&mut self) {
+        let Some(pending) = self.pending.as_ref() else {
+            return;
+        };
+        let path = match pending {
+            Pending::Open { path, .. } => path,
+            Pending::Crossfade { path, .. } => path,
+        };
+        if crate::memory::state(&path.to_string_lossy()) == crate::memory::Load::Downloading {
+            return;
+        }
+        match self.pending.take().expect("pending command") {
+            Pending::Open {
+                path,
+                position_ms,
+                play,
+                looping,
+            } => self.open_clip(path, position_ms, play, looping),
+            Pending::Crossfade { path, slot } => self.crossfade_clip(path, slot),
         }
     }
 
@@ -844,6 +920,14 @@ fn pump_messages() -> bool {
     true
 }
 
+/// Writes one line to the host log when it could be opened.
+fn note(log_file: &mut Option<std::fs::File>, text: &str) {
+    use std::io::Write;
+    if let Some(file) = log_file.as_mut() {
+        let _ = writeln!(file, "{text}");
+    }
+}
+
 fn run(
     options: HostOptions,
     control: Receiver<ControlCommand>,
@@ -856,13 +940,8 @@ fn run(
     }
 
     let config = options.config;
-    let (date, _) = desktop::local_clock();
-    let transport: Arc<dyn wallpaper_core::aerials::http::Transport> = Arc::new(HttpTransport);
-    let mut engine = Engine::new(config.clone(), date, transport)?;
-    let monitors = desktop::enumerate_monitors(config.primary_only);
-    engine.set_monitors(monitors.clone());
-
-    let mut host = Host::new(&config, monitors)?;
+    // The log opens first: a host that cannot start leaves a reason behind
+    // instead of a silent tray icon.
     let mut log_file = options.log_path.and_then(|path| {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -873,6 +952,31 @@ fn run(
             .open(path)
             .ok()
     });
+    let (date, _) = desktop::local_clock();
+    let transport: Arc<dyn wallpaper_core::aerials::http::Transport> = Arc::new(HttpTransport);
+    let mut engine = match Engine::new(config.clone(), date, transport) {
+        Ok(engine) => engine,
+        Err(error) => {
+            note(&mut log_file, &format!("ERROR engine: {error}"));
+            return Err(error);
+        }
+    };
+    let monitors = desktop::enumerate_monitors(config.primary_only);
+    if monitors.is_empty() {
+        let error = "no monitors were found".to_string();
+        note(&mut log_file, &format!("ERROR host: {error}"));
+        return Err(error);
+    }
+    engine.set_monitors(monitors.clone());
+
+    let mut prefetched_at = Instant::now() - std::time::Duration::from_secs(10);
+    let mut host = match Host::new(&config, monitors) {
+        Ok(host) => host,
+        Err(error) => {
+            note(&mut log_file, &format!("ERROR host: {error}"));
+            return Err(error);
+        }
+    };
 
     let initial = engine.start(&host.host_state());
     host.apply(initial);
@@ -915,8 +1019,24 @@ fn run(
         let state = host.host_state();
         let commands = engine.tick(dt, &state);
         host.apply(commands);
+        host.advance_pending();
         host.poll_devices();
         host.maintain(&config);
+
+        // The clip after the current one is fetched while this one plays, so a
+        // slow link does not sit idle during playback.
+        if prefetched_at.elapsed().as_millis() >= 1500 {
+            prefetched_at = Instant::now();
+            let urls = engine.catalog_urls();
+            if urls.len() > 1 {
+                let index = engine.playlist_index();
+                if let Some(next) = urls.get(index + 1).or_else(|| urls.first()) {
+                    if next != urls.get(index).unwrap_or(next) {
+                        crate::memory::prefetch(next);
+                    }
+                }
+            }
+        }
 
         let snapshot = engine.status(&state);
         host.publish_saver(snapshot.saver_active);

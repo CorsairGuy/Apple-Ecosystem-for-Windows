@@ -1,0 +1,275 @@
+//! Clips are downloaded into memory and handed to the decoder from a loopback
+//! endpoint: nothing of a clip's size reaches the drive, and the picture starts
+//! only when the whole clip is in memory, so playback reads at memory speed
+//! instead of the network's. The next clip downloads while the current plays.
+
+use std::collections::{HashMap, VecDeque};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+
+use crate::devices;
+
+/// How many clips stay in memory: the one on screen, the one a cross-fade is
+/// bringing in and the one being fetched for later. Dropping the playing clip
+/// early would answer its remaining range requests with 404.
+const KEEP: usize = 3;
+
+struct Clip {
+    /// Shared with every connection that hands the clip to a decoder: a
+    /// multi-hundred-megabyte clip is never copied per request.
+    body: Mutex<Option<Arc<Vec<u8>>>>,
+    finished: Mutex<(bool, Option<String>)>,
+    ready: Condvar,
+}
+
+impl Clip {
+    fn new() -> Clip {
+        Clip {
+            body: Mutex::new(None),
+            finished: Mutex::new((false, None)),
+            ready: Condvar::new(),
+        }
+    }
+
+    /// Bytes of a finished clip; blocks while the download is still running.
+    fn wait(&self) -> Option<Arc<Vec<u8>>> {
+        let mut finished = self.finished.lock().expect("clip lock");
+        while !finished.0 {
+            let (guard, _) = self
+                .ready
+                .wait_timeout(finished, std::time::Duration::from_secs(600))
+                .expect("clip wait");
+            finished = guard;
+            if !finished.0 {
+                return None;
+            }
+        }
+        if finished.1.is_some() {
+            return None;
+        }
+        drop(finished);
+        self.body.lock().expect("clip body").clone()
+    }
+}
+
+struct Store {
+    clips: HashMap<String, Arc<Clip>>,
+    order: VecDeque<String>,
+}
+
+fn store() -> &'static Mutex<Store> {
+    static STORE: OnceLock<Mutex<Store>> = OnceLock::new();
+    STORE.get_or_init(|| {
+        Mutex::new(Store {
+            clips: HashMap::new(),
+            order: VecDeque::new(),
+        })
+    })
+}
+
+fn key_for(url: &str) -> String {
+    // FNV-1a: stable across runs, short enough for a path.
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in url.as_bytes() {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x1000_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// Starts a download unless the clip is already held, and returns the loopback
+/// URL the decoder should open.
+pub fn local_url(url: &str) -> String {
+    let key = key_for(url);
+    let mut state = store().lock().expect("store lock");
+    if !state.clips.contains_key(&key) {
+        let clip = Arc::new(Clip::new());
+        state.clips.insert(key.clone(), Arc::clone(&clip));
+        state.order.push_back(key.clone());
+        while state.order.len() > KEEP {
+            if let Some(oldest) = state.order.pop_front() {
+                state.clips.remove(&oldest);
+            }
+        }
+        let source = url.to_string();
+        std::thread::Builder::new()
+            .name("clip-memory".to_string())
+            .spawn(move || download(clip, source))
+            .expect("clip thread");
+    } else if let Some(position) = state.order.iter().position(|entry| entry == &key) {
+        // Keep recently used clips at the back.
+        state.order.remove(position);
+        state.order.push_back(key.clone());
+    }
+    drop(state);
+    format!("http://127.0.0.1:{}/{key}", port())
+}
+
+/// Whether a path is a catalog address rather than a local file.
+pub fn is_remote(path: &std::path::Path) -> bool {
+    let text = path.to_string_lossy();
+    text.starts_with("http://") || text.starts_with("https://")
+}
+
+/// How far a requested clip's download has come.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Load {
+    Downloading,
+    Ready,
+    Failed,
+}
+
+/// The state of a clip that is being kept in memory.
+pub fn state(url: &str) -> Load {
+    let key = key_for(url);
+    let state = store().lock().expect("store lock");
+    let Some(clip) = state.clips.get(&key) else {
+        return Load::Downloading;
+    };
+    let finished = clip.finished.lock().expect("clip lock");
+    if !finished.0 {
+        return Load::Downloading;
+    }
+    if finished.1.is_some() {
+        Load::Failed
+    } else {
+        Load::Ready
+    }
+}
+
+/// The loopback URL for a catalog address, or the path itself for a local file.
+pub fn locate(path: &std::path::Path) -> std::path::PathBuf {
+    let text = path.to_string_lossy();
+    if is_remote(path) {
+        std::path::PathBuf::from(local_url(&text))
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Downloads a clip that is expected to play later.
+pub fn prefetch(url: &str) {
+    if url.starts_with("http://") || url.starts_with("https://") {
+        let _ = local_url(url);
+    }
+}
+
+fn download(clip: Arc<Clip>, url: String) {
+    let mut body = Vec::new();
+    let result = (|| -> Result<(), String> {
+        let source = if url.starts_with("https://sylvan.apple.com/") {
+            url.replacen("https://", "http://", 1)
+        } else {
+            url.clone()
+        };
+        let stream = devices::Stream::open(&source)?;
+        let mut buffer = vec![0u8; 1 << 20];
+        loop {
+            let read = stream.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            body.extend_from_slice(&buffer[..read]);
+        }
+        Ok(())
+    })();
+    let mut finished = clip.finished.lock().expect("clip lock");
+    match result {
+        Ok(()) => {
+            *clip.body.lock().expect("clip body") = Some(Arc::new(body));
+            *finished = (true, None);
+        }
+        Err(error) => *finished = (true, Some(error)),
+    }
+    clip.ready.notify_all();
+}
+
+fn port() -> u16 {
+    static PORT: OnceLock<u16> = OnceLock::new();
+    *PORT.get_or_init(|| {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("loopback listener");
+        let port = listener.local_addr().expect("listener address").port();
+        std::thread::Builder::new()
+            .name("clip-server".to_string())
+            .spawn(move || {
+                for connection in listener.incoming().flatten() {
+                    std::thread::spawn(move || serve(connection));
+                }
+            })
+            .expect("clip server");
+        port
+    })
+}
+
+fn serve(mut connection: TcpStream) {
+    let mut request = Vec::new();
+    let mut byte = [0u8; 1];
+    while request.len() < 8192 {
+        match connection.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => {
+                request.push(byte[0]);
+                if request.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            Err(_) => return,
+        }
+    }
+    let text = String::from_utf8_lossy(&request);
+    let mut lines = text.lines();
+    let Some(first) = lines.next() else {
+        return;
+    };
+    let path = first.split_whitespace().nth(1).unwrap_or("/");
+    let key = path.trim_start_matches('/').split('?').next().unwrap_or("");
+    let range = lines
+        .find_map(|line| line.strip_prefix("Range: ").or_else(|| line.strip_prefix("range: ")))
+        .and_then(parse_range);
+
+    let clip = {
+        let state = store().lock().expect("store lock");
+        state.clips.get(key).cloned()
+    };
+    let Some(clip) = clip else {
+        let _ = connection.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+        return;
+    };
+    let Some(body) = clip.wait() else {
+        let _ = connection.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n");
+        return;
+    };
+    let total = body.len() as u64;
+    let (start, end) = match range {
+        Some((start, end)) => (start.min(total), end.unwrap_or(total - 1).min(total - 1)),
+        None => (0, total.saturating_sub(1)),
+    };
+    if total == 0 || start > end {
+        let _ = connection.write_all(b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\n\r\n");
+        return;
+    }
+    let slice = &body[start as usize..=end as usize];
+    let header = if range.is_some() {
+        format!(
+            "HTTP/1.1 206 Partial Content\r\nContent-Type: video/quicktime\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            slice.len()
+        )
+    } else {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: video/quicktime\r\nAccept-Ranges: bytes\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+        )
+    };
+    let _ = connection.write_all(header.as_bytes());
+    let _ = connection.write_all(slice);
+    let _ = connection.flush();
+}
+
+fn parse_range(value: &str) -> Option<(u64, Option<u64>)> {
+    let value = value.trim();
+    let value = value.strip_prefix("bytes=")?;
+    let (start, end) = value.split_once('-')?;
+    let start = start.trim().parse::<u64>().ok()?;
+    let end = end.trim().parse::<u64>().ok();
+    Some((start, end))
+}
