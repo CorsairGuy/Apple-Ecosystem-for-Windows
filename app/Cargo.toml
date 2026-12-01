@@ -13,18 +13,9 @@ path = "src/main.rs"
 [dependencies]
 wallpaper-core.workspace = true
 wallpaper = { path = "../wallpaper" }
+apple-airplay = { path = "../airplay" }
 windows.workspace = true
 
-runtime = { git = "https://github.com/CorsairGuy/AirPlay", rev = "f7d03838339232fe45051d83319742d37d17e173", features = ["mirroring", "hls"] }
-media = { git = "https://github.com/CorsairGuy/AirPlay", rev = "f7d03838339232fe45051d83319742d37d17e173" }
-sessions = { git = "https://github.com/CorsairGuy/AirPlay", rev = "f7d03838339232fe45051d83319742d37d17e173" }
-device = { git = "https://github.com/CorsairGuy/AirPlay", rev = "f7d03838339232fe45051d83319742d37d17e173" }
-audio_stream = { git = "https://github.com/CorsairGuy/AirPlay", rev = "f7d03838339232fe45051d83319742d37d17e173" }
-mirror = { git = "https://github.com/CorsairGuy/AirPlay", rev = "f7d03838339232fe45051d83319742d37d17e173" }
-video = { git = "https://github.com/CorsairGuy/AirPlay", rev = "f7d03838339232fe45051d83319742d37d17e173" }
-hls = { git = "https://github.com/CorsairGuy/AirPlay", rev = "f7d03838339232fe45051d83319742d37d17e173" }
-timesync = { git = "https://github.com/CorsairGuy/AirPlay", rev = "f7d03838339232fe45051d83319742d37d17e173" }
-tokio = { version = "1", features = ["rt-multi-thread", "time", "signal"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-appender = "0.2"

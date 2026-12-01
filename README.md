@@ -9,8 +9,11 @@
 ## Раскладка
 
 ```
-airplay/                Windows-адаптер AirPlay
-  app/src/airplay/      приёмник, зеркалирование, фото, хуки плеера
+airplay/                Windows-адаптер AirPlay (crate apple-airplay)
+  src/receiver.rs       профиль DEXP и запуск приёмника
+  src/video.rs          MRV1 → video-viewer.exe для зеркалирования
+  src/photo.rs          фото → photo-viewer.exe
+  src/player.rs         параметры HLS-плеера и показ его окна
   player/               dexp-gst-player.c — полноэкранный HLS-плеер
   native/               video-viewer.c (MRV1), photo-viewer.c (WIC), build.sh
   docs/                 заметки по HLS и диагностике
@@ -23,7 +26,6 @@ wallpaper/              Windows-интеграция обоев (библиот�
   src/transport.rs      транспорт ядра поверх WinHTTP-слоя
   src/bin/saver.rs      .scr: просит хост войти в заставку и ждёт выхода
 app/                    трей, настройки, запуск AirPlay
-  src/airplay/          профиль DEXP, зеркалирование, фото, плеер
   src/config.rs         ini-конфигурация → EngineConfig
   src/settings.rs       небольшое окно настроек и статус
   src/main.rs           трей, меню, жизненный цикл AirPlay и хоста обоев

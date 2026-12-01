@@ -1,5 +1,5 @@
 [workspace]
-members = ["wallpaper", "app"]
+members = ["wallpaper", "app", "airplay"]
 resolver = "2"
 
 [workspace.package]

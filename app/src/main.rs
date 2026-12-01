@@ -2,7 +2,6 @@
 //! and the wallpaper engine. Both run in their own threads; this process owns
 //! the tray icon, the settings window and their lifetimes.
 
-mod airplay;
 mod config;
 mod settings;
 
@@ -10,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use airplay::receiver::{AirplayConfig, AirplayHandle};
+use apple_airplay::receiver::{self_test as receiver_self_test, AirplayConfig, AirplayHandle};
 use wallpaper::HostHandle;
 use wallpaper_core::control::ControlCommand;
 use wallpaper_core::session::Mode;
@@ -258,7 +257,7 @@ fn self_test(config: &Config) -> i32 {
     let player = helper_path("dexp-gst-player.exe", "APPLE_AIRPLAY_PLAYER");
     let viewer = helper_path("video-viewer.exe", "APPLE_AIRPLAY_VIDEO_VIEWER");
     let photo = helper_path("photo-viewer.exe", "APPLE_AIRPLAY_PHOTO_VIEWER");
-    match airplay::receiver::self_test(&airplay, player, viewer, photo) {
+    match receiver_self_test(&airplay, player, viewer, photo) {
         Ok(()) => 0,
         Err(error) => {
             eprintln!("AIRPLAY SELF-TEST failed: {error}");
