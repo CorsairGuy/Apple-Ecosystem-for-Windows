@@ -794,9 +794,9 @@ impl Host {
     }
 
     /// Explorer restarts destroy the child windows; displays come and go.
-    fn maintain(&mut self, config: &EngineConfig) {
+    fn maintain(&mut self, config: &EngineConfig) -> Option<String> {
         if self.since_maintain.elapsed() < Duration::from_millis(1500) {
-            return;
+            return None;
         }
         self.since_maintain = Instant::now();
 
@@ -809,10 +809,19 @@ impl Host {
         let dead = self.surfaces.iter().any(|surface| !surface.usable());
         if layout_changed || dead {
             if !monitors.is_empty() {
+                let note = format!(
+                    "REBUILD monitors={} surfaces={} layout={} dead={} saver={}",
+                    monitors.len(),
+                    self.surfaces.len(),
+                    layout_changed,
+                    dead,
+                    self.saver
+                );
                 self.rebuild(monitors.clone());
                 push_event(Event::Displays(monitors));
+                return Some(note);
             }
-            return;
+            return None;
         }
 
         // The saver covers the desktop, and anything that painted over it
@@ -837,6 +846,7 @@ impl Host {
                 }
             }
         }
+        None
     }
 
     fn rebuild(&mut self, monitors: Vec<MonitorRect>) {
@@ -1039,7 +1049,9 @@ fn run(
         host.apply(commands);
         host.advance_pending();
         host.poll_devices();
-        host.maintain(&config);
+        if let Some(text) = host.maintain(&config) {
+            note(&mut log_file, &text);
+        }
 
         // The clip after the current one is fetched while this one plays, so a
         // slow link does not sit idle during playback.
