@@ -25,6 +25,11 @@ windows = { version = "0.52", features = [
   "Win32_UI_WindowsAndMessaging",
 ] }
 
+# bindgen 0.73 emits an invalid repr for __tile1024i_str with clang 21 on
+# Windows; the vendored build script blocklists those AMX intrinsics.
+[patch.crates-io]
+ffmpeg-sys-next = { path = "vendor/ffmpeg-sys-next" }
+
 [profile.release]
 lto = true
 codegen-units = 1

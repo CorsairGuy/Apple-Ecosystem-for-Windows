@@ -23,6 +23,9 @@ pub struct Config {
     pub prefetch: usize,
     pub primary_only: bool,
     pub offline: bool,
+    pub airplay_enabled: bool,
+    pub airplay_port: u16,
+    pub airplay_audio: String,
 }
 
 impl Default for Config {
@@ -40,6 +43,9 @@ impl Default for Config {
             prefetch: 2,
             primary_only: false,
             offline: false,
+            airplay_enabled: true,
+            airplay_port: 7123,
+            airplay_audio: "default".to_string(),
         }
     }
 }
@@ -91,6 +97,9 @@ impl Config {
                 "prefetch" => config.prefetch = value.parse().unwrap_or(config.prefetch),
                 "primary_only" => config.primary_only = truthy(value),
                 "offline" => config.offline = truthy(value),
+                "airplay_enabled" => config.airplay_enabled = truthy(value),
+                "airplay_port" => config.airplay_port = value.parse().unwrap_or(config.airplay_port),
+                "airplay_audio" => config.airplay_audio = value.to_string(),
                 _ => {}
             }
         }
@@ -117,7 +126,10 @@ impl Config {
              cache_limit_mb={}\n\
              prefetch={}\n\
              primary_only={}\n\
-             offline={}\n",
+             offline={}\n\
+             airplay_enabled={}\n\
+             airplay_port={}\n\
+             airplay_audio={}\n",
             self.item,
             self.saver_item,
             self.mode,
@@ -130,6 +142,9 @@ impl Config {
             self.prefetch,
             self.primary_only as i32,
             self.offline as i32,
+            self.airplay_enabled as i32,
+            self.airplay_port,
+            self.airplay_audio,
         );
         fs::write(path, text)
     }

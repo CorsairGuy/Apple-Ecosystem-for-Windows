@@ -1,14 +1,16 @@
-//! Tray shell for the wallpaper engine.
-//!
-//! The host runs in its own thread; this process only owns the tray icon, the
-//! small settings window and the lifetime of the host.
+//! Apple Ecosystem for Windows: one tray application for the AirPlay receiver
+//! and the wallpaper engine. Both run in their own threads; this process owns
+//! the tray icon, the settings window and their lifetimes.
 
+mod airplay;
 mod config;
 mod settings;
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+use airplay::receiver::{AirplayConfig, AirplayHandle};
 use wallpaper::HostHandle;
 use wallpaper_core::control::ControlCommand;
 use wallpaper_core::session::Mode;
@@ -23,8 +25,9 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, GetCursorPos, GetMessageW, LoadIconW, PostMessageW, PostQuitMessage,
-    RegisterClassW, SetForegroundWindow, SetTimer, TrackPopupMenu, TranslateMessage, HMENU,
-    IDI_APPLICATION, MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, WNDCLASSW,
+    RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, SetTimer, TrackPopupMenu,
+    TranslateMessage, HMENU, IDI_APPLICATION, MF_GRAYED, MF_STRING, MSG, TPM_BOTTOMALIGN,
+    TPM_RIGHTBUTTON, WNDCLASSW,
 };
 
 use config::Config;
@@ -33,12 +36,15 @@ pub struct App {
     pub config: Config,
     pub config_path: PathBuf,
     pub host: Option<HostHandle>,
+    pub airplay: Option<AirplayHandle>,
+    pub airplay_error: Option<String>,
     pub settings: HWND,
     pub tray: HWND,
     pub status: String,
 }
 
 static APP: OnceLock<Mutex<App>> = OnceLock::new();
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 pub fn app() -> &'static Mutex<App> {
     APP.get().expect("application state is initialized first")
@@ -59,12 +65,20 @@ fn wide(text: &str) -> Vec<u16> {
 }
 
 fn main() {
+    init_logs();
     let config_path = config::default_path();
     let config = Config::load(&config_path);
+
+    if std::env::args().any(|argument| argument == "--airplay-self-test") {
+        std::process::exit(self_test(&config));
+    }
+
     let _ = APP.set(Mutex::new(App {
         config,
         config_path: config_path.clone(),
         host: None,
+        airplay: None,
+        airplay_error: None,
         settings: HWND(0),
         tray: HWND(0),
         status: String::new(),
@@ -114,6 +128,13 @@ fn main() {
     unsafe {
         let _ = SetTimer(tray, 1, 1000, None);
     }
+    TASKBAR_CREATED.store(
+        unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
+        Ordering::Relaxed,
+    );
+    // AirPlay first: mirroring and casting should be available at once, while
+    // the wallpaper host may still be loading its catalog.
+    restart_airplay();
     restart_host();
     update_tooltip();
 
@@ -133,6 +154,9 @@ fn main() {
     if let Some(mut host) = app().lock().expect("app lock").host.take() {
         host.stop();
     }
+    if let Some(mut airplay) = app().lock().expect("app lock").airplay.take() {
+        airplay.stop();
+    }
 }
 
 pub(crate) fn restart_host() {
@@ -145,6 +169,102 @@ pub(crate) fn restart_host() {
         log_path: Some(state.config.state_dir.join("host.log")),
     };
     state.host = Some(HostHandle::spawn(options));
+}
+
+fn init_logs() {
+    let directory = config::default_dir().join("logs");
+    let _ = std::fs::create_dir_all(&directory);
+    let writer = tracing_appender::rolling::never(&directory, "airplay.log");
+    let filter = std::env::var("APPLE_LOG").unwrap_or_else(|_| "info".to_string());
+    let _ = tracing_subscriber::fmt()
+        .with_writer(writer)
+        .with_ansi(false)
+        .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
+        .try_init();
+}
+
+fn airplay_config(config: &Config) -> AirplayConfig {
+    AirplayConfig {
+        enabled: config.airplay_enabled,
+        name: "DEXP".to_string(),
+        port: config.airplay_port,
+        audio_device: config.airplay_audio.clone(),
+        state_dir: config.state_dir.join("airplay"),
+    }
+}
+
+fn helper_path(file: &str, variable: &str) -> PathBuf {
+    if let Ok(path) = std::env::var(variable) {
+        return PathBuf::from(path);
+    }
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(PathBuf::from))
+        .unwrap_or_default();
+    let candidates = [
+        exe_dir.join(file),
+        exe_dir.join("airplay").join(file),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("airplay")
+            .join("bin")
+            .join(file),
+        config::default_dir().join("bin").join(file),
+    ];
+    candidates
+        .into_iter()
+        .find(|candidate| candidate.is_file())
+        .unwrap_or_else(|| exe_dir.join(file))
+}
+
+pub(crate) fn restart_airplay() {
+    let mut state = app().lock().expect("app lock");
+    if let Some(mut airplay) = state.airplay.take() {
+        airplay.stop();
+    }
+    state.airplay_error = None;
+    if !state.config.airplay_enabled {
+        return;
+    }
+    let config = airplay_config(&state.config);
+    let player = helper_path("dexp-gst-player.exe", "APPLE_AIRPLAY_PLAYER");
+    let viewer = helper_path("video-viewer.exe", "APPLE_AIRPLAY_VIDEO_VIEWER");
+    let photo = helper_path("photo-viewer.exe", "APPLE_AIRPLAY_PHOTO_VIEWER");
+    match AirplayHandle::start(&config, player, viewer, photo) {
+        Ok(airplay) => state.airplay = Some(airplay),
+        Err(error) => {
+            tracing::error!(%error, "AirPlay did not start");
+            state.airplay_error = Some(error);
+        }
+    }
+}
+
+fn airplay_line(state: &App) -> String {
+    if let Some(error) = &state.airplay_error {
+        return format!("AirPlay: ошибка — {error}");
+    }
+    if let Some(airplay) = &state.airplay {
+        return format!("AirPlay DEXP · порт {}", airplay.port());
+    }
+    if state.config.airplay_enabled {
+        "AirPlay: запуск…".to_string()
+    } else {
+        "AirPlay: выключен".to_string()
+    }
+}
+
+fn self_test(config: &Config) -> i32 {
+    let airplay = airplay_config(config);
+    let player = helper_path("dexp-gst-player.exe", "APPLE_AIRPLAY_PLAYER");
+    let viewer = helper_path("video-viewer.exe", "APPLE_AIRPLAY_VIDEO_VIEWER");
+    let photo = helper_path("photo-viewer.exe", "APPLE_AIRPLAY_PHOTO_VIEWER");
+    match airplay::receiver::self_test(&airplay, player, viewer, photo) {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("AIRPLAY SELF-TEST failed: {error}");
+            1
+        }
+    }
 }
 
 fn toggle_pause() {
@@ -165,6 +285,9 @@ fn quit() {
     remove_icon(app().lock().expect("app lock").tray);
     if let Some(mut host) = app().lock().expect("app lock").host.take() {
         host.stop();
+    }
+    if let Some(mut airplay) = app().lock().expect("app lock").airplay.take() {
+        airplay.stop();
     }
     let tray = app().lock().expect("app lock").tray;
     unsafe {
@@ -222,11 +345,11 @@ fn status_line(host: &HostHandle) -> String {
 fn update_tooltip() {
     let (tray, text) = {
         let state = app().lock().expect("app lock");
-        let text = match &state.host {
+        let wall = match &state.host {
             Some(host) => status_line(host),
-            None => "Ядро не запущено".to_string(),
+            None => "Обои: не запущены".to_string(),
         };
-        (state.tray, text)
+        (state.tray, format!("{wall} · {}", airplay_line(&state)))
     };
     set_status(text.clone());
     let mut icon = NOTIFYICONDATAW {
@@ -281,11 +404,18 @@ fn show_menu(tray: HWND) {
     let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
         return;
     };
+    let airplay = {
+        let state = app().lock().expect("app lock");
+        airplay_line(&state)
+    };
+    let airplay_text = wide(&airplay);
     unsafe {
+        let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 10, PCWSTR(airplay_text.as_ptr()));
         let _ = AppendMenuW(menu, MF_STRING, 1, w!("Настройки…"));
-        let _ = AppendMenuW(menu, MF_STRING, 2, w!("Пауза / продолжить"));
-        let _ = AppendMenuW(menu, MF_STRING, 3, w!("Заставка"));
-        let _ = AppendMenuW(menu, MF_STRING, 4, w!("Перезапустить ядро"));
+        let _ = AppendMenuW(menu, MF_STRING, 6, w!("Перезапустить AirPlay"));
+        let _ = AppendMenuW(menu, MF_STRING, 4, w!("Перезапустить обои"));
+        let _ = AppendMenuW(menu, MF_STRING, 2, w!("Обои: пауза / продолжить"));
+        let _ = AppendMenuW(menu, MF_STRING, 3, w!("Обои: заставка"));
         let _ = AppendMenuW(menu, MF_STRING, 5, w!("Выход"));
     }
     let mut point = POINT::default();
@@ -312,6 +442,11 @@ unsafe extern "system" fn tray_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if message == TASKBAR_CREATED.load(Ordering::Relaxed) && message != 0 {
+        // Explorer restarted: its notification area is new and empty.
+        add_icon(hwnd);
+        return LRESULT(0);
+    }
     match message {
         WM_TRAY => {
             let event = (lparam.0 & 0xFFFF) as usize;
@@ -329,6 +464,7 @@ unsafe extern "system" fn tray_proc(
                 3 => enter_saver(),
                 4 => restart_host(),
                 5 => quit(),
+                6 => restart_airplay(),
                 _ => {}
             }
             LRESULT(0)
@@ -366,6 +502,7 @@ pub fn apply_config(config: Config, path: PathBuf) {
         set_status(format!("Не удалось сохранить настройки: {error}"));
         return;
     }
+    restart_airplay();
     restart_host();
     let settings = app().lock().expect("app lock").settings;
     settings::refresh_status(settings);
@@ -373,8 +510,9 @@ pub fn apply_config(config: Config, path: PathBuf) {
 
 pub fn current_status() -> String {
     let state = app().lock().expect("app lock");
-    match &state.host {
+    let wall = match &state.host {
         Some(host) => status_line(host),
-        None => "Ядро не запущено".to_string(),
-    }
+        None => "Обои: не запущены".to_string(),
+    };
+    format!("{wall} · {}", airplay_line(&state))
 }

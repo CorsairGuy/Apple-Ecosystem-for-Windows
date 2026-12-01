@@ -1,23 +1,32 @@
-# Apple Ecosystem for Windows — обои и заставка
+# Apple Ecosystem for Windows — AirPlay и обои
 
-Windows-оболочка для Rust-ядра [`CorsairGuy/Wallpaper`](https://github.com/CorsairGuy/Wallpaper).
-Ядро подключено git-зависимостью (`wallpaper-core`, закреплённый `rev`): состояния,
-сценарии, каталоги, кэш и планировщик живут там и здесь не повторяются.
+Одно приложение в трее: приёмник AirPlay для iPhone/iPad и обои-заставка.
+Протоколы, приёмник, HLS-обмен и обои подключены git-зависимостями
+[`CorsairGuy/AirPlay`](https://github.com/CorsairGuy/AirPlay) и
+[`CorsairGuy/Wallpaper`](https://github.com/CorsairGuy/Wallpaper) с
+закреплёнными `rev`; в этом репозитории — только Windows-часть.
 
 ## Раскладка
 
 ```
-wallpaper/            Windows-интеграция (библиотека + .scr)
-  native/             C-слой устройств из прототипа: video.c, still.c, http.c
-  src/devices.rs      безопасные обёртки над C (GStreamer, WIC, WinHTTP)
-  src/desktop.rs      мониторы, слой WorkerW/Progman, окна, ввод, часы
-  src/host.rs         цикл ядра: команды → окна/декодеры, события → ядро
-  src/transport.rs    транспорт ядра поверх WinHTTP-слоя
-  src/bin/saver.rs    .scr: просит хост войти в заставку и ждёт выхода
-app/                  трей и настройки
-  src/config.rs       ini-конфигурация → EngineConfig
-  src/settings.rs     небольшое окно настроек и статус
-  src/main.rs         трей, меню, жизненный цикл хоста
+airplay/                Windows-адаптер AirPlay
+  app/src/airplay/      приёмник, зеркалирование, фото, хуки плеера
+  player/               dexp-gst-player.c — полноэкранный HLS-плеер
+  native/               video-viewer.c (MRV1), photo-viewer.c (WIC), build.sh
+  docs/                 заметки по HLS и диагностике
+  bin/                  собранные .exe (не коммитятся)
+wallpaper/              Windows-интеграция обоев (библиотека + .scr)
+  native/               C-слой устройств: video.c, still.c, http.c
+  src/devices.rs        безопасные обёртки над C (GStreamer, WIC, WinHTTP)
+  src/desktop.rs        мониторы, слой WorkerW/Progman, окна, ввод, часы
+  src/host.rs           цикл ядра: команды → окна/декодеры, события → ядро
+  src/transport.rs      транспорт ядра поверх WinHTTP-слоя
+  src/bin/saver.rs      .scr: просит хост войти в заставку и ждёт выхода
+app/                    трей, настройки, запуск AirPlay
+  src/airplay/          профиль DEXP, зеркалирование, фото, плеер
+  src/config.rs         ini-конфигурация → EngineConfig
+  src/settings.rs       небольшое окно настроек и статус
+  src/main.rs           трей, меню, жизненный цикл AirPlay и хоста обоев
 ```
 
 `native/` — это устройства, а не логика: композитор GStreamer с двумя слотами и
@@ -31,30 +40,59 @@ PTS-пробой, WIC-смешивание кадров, WinHTTP-загрузк�
 ```bash
 export PATH=/c/msys64/ucrt64/bin:$PATH
 export PKG_CONFIG_PATH=C:/msys64/ucrt64/lib/pkgconfig
+export LIBCLANG_PATH=C:/msys64/ucrt64/bin
+export CARGO_TARGET_DIR=$PWD/../apple-ecosystem-target
 rustup run stable-x86_64-pc-windows-gnu cargo build --workspace
+bash airplay/native/build.sh
 ```
 
 `build.rs` вызывает `pkg-config` для `gstreamer-1.0`, `gstreamer-video-1.0`,
-`glib-2.0` и линкует Win32-библиотеки. Готовые файлы:
-`target/debug/apple-ecosystem-windows.exe` и `target/debug/saver.exe`.
+`glib-2.0` и линкует Win32-библиотеки. `airplay/native/build.sh` собирает
+`airplay/bin/dexp-gst-player.exe`, `video-viewer.exe` и `photo-viewer.exe`;
+эти файлы не коммитятся, но должны лежать рядом с приложением или в
+`airplay/bin/` в дереве исходников.
 
-При запуске `gstreamer-1.0/bin` должен быть в `PATH` (или рядом с `.exe`).
+Готовые файлы: `target/debug/apple-ecosystem.exe` и `target/debug/saver.exe`.
+
+При запуске `gstreamer-1.0/bin` должен быть в `PATH` (или в `APPLE_GST_BIN`).
+Приложение само добавляет `C:\msys64\ucrt64\bin` в PATH дочернего плеера.
 
 ## Запуск
 
-1. `apple-ecosystem-windows.exe` — иконка в трее. Меню: настройки, пауза,
-   заставка, перезапуск ядра, выход.
+1. `apple-ecosystem.exe` — иконка в трее. Меню: состояние AirPlay,
+   настройки, перезапуск AirPlay, перезапуск обоев, пауза/заставка обоев,
+   выход.
 2. Настройки пишутся в `%LOCALAPPDATA%\AppleEcosystem\wallpaper\wallpaper.ini`
-   (переопределяется `APPLE_ECOSYSTEM_CONFIG`). Ключи: `item`, `saver_item`,
+   (переопределяется `APPLE_ECOSYSTEM_CONFIG`). Ключи обоев: `item`, `saver_item`,
    `mode` (`live`/`static`/`saver`), `idle_seconds`, `catalog`, `day_manifest`,
    `state_dir`, `cache_dir`, `cache_limit_mb`, `prefetch`, `primary_only`,
-   `offline`. Состав настроек предварительный и подлежит согласованию.
+   `offline`. Ключи AirPlay: `airplay_enabled`, `airplay_port`,
+   `airplay_audio` (WASAPI device id или `default`).
 3. Заставка: скопируйте `saver.exe` как `wallpaper.scr` и выберите его в
    параметрах экрана. `.scr` не рисует сам — он поднимает событие
    `Local\WallpaperEnterSaver`, ждёт `Local\WallpaperSaverActive` и выходит,
    когда хост вернулся на рабочий стол.
 
-`state.ini` и кэш лежат в `state_dir`; журнал хоста — `host.log` там же.
+`state.ini` и кэш лежат в `state_dir`; журнал хоста — `host.log` там же,
+журнал AirPlay — `%LOCALAPPDATA%\AppleEcosystem\logs\airplay.log`.
+
+### Профиль AirPlay
+
+Зашит рабочий профиль: имя `DEXP`, модель `OLED55C4RLA.DRUQLJP`,
+`features=0x8300527FFEE7`, accessory type `1`, PIN `1111`, source version
+`550.10`. Это та связка, при которой iPhone показывает ТВ-иконку и работает
+зеркалирование; менять её из настроек нельзя. Порт и звуковое устройство —
+можно.
+
+Проверка приёмника без iPhone:
+
+```bash
+./apple-ecosystem.exe --airplay-self-test
+```
+
+Команда поднимает приёмник на 7124, читает `/info` и `/server-info` и
+проверяет модель, имя и карточку видео. Проверка плеера на локальных
+фикстурах: `dexp-gst-player.exe <master.m3u8> --check`.
 
 ## Как связаны хост и ядро
 
@@ -73,10 +111,20 @@ rustup run stable-x86_64-pc-windows-gnu cargo build --workspace
 
 ## Проверено
 
-* `cargo build --workspace` (GNU-toolchain, GStreamer из MSYS2).
+* `cargo check -p apple-ecosystem` и `cargo build -p apple-ecosystem`
+  (GNU-toolchain, GStreamer из MSYS2, отдельный `CARGO_TARGET_DIR`).
 * `cargo test --workspace`: 4 теста конфигурации (значения по умолчанию,
   круговой ini-обмен, отсутствующий файл, отображение режимов).
 * `saver.exe /s` без запущенного хоста завершается с кодом 0, не открывая окна.
+* `apple-ecosystem.exe --airplay-self-test`: `/info` и `/server-info` отдают
+  `DEXP`, `OLED55C4RLA.DRUQLJP` и карточку 639.
+* `photo-viewer.exe --check`: WIC декодирует JPEG и печатает размеры.
+* `dexp-gst-player.exe <fixture>/master-audio.m3u8 --check`: `READY`,
+  `STREAMS audio=2 video=1`, `DURATION`, `POSITION` растёт.
+
+Не проверено без iPhone: зеркалирование и фото с устройства, YouTube и
+Shorts, пауза/перемотка/громкость с iPhone, ТВ-иконка. DRM/FairPlay не
+поддерживается: ядро отвечает `415` и показывает карточку, а не видео.
 
 ## Не проверено
 

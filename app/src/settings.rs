@@ -30,6 +30,9 @@ const ID_CATALOG: usize = 1004;
 const ID_IDLE: usize = 1005;
 const ID_CACHE: usize = 1006;
 const ID_MODE: usize = 1007;
+const ID_AIRPLAY_ENABLED: usize = 1008;
+const ID_AIRPLAY_PORT: usize = 1009;
+const ID_AIRPLAY_AUDIO: usize = 1010;
 const ID_STATUS: usize = 1100;
 
 const ID_APPLY: usize = 2001;
@@ -77,7 +80,7 @@ pub fn show() {
     };
     let _ = unsafe { RegisterClassW(&window_class) };
 
-    let title = wide("Wallpaper — настройки");
+    let title = wide("Apple Ecosystem — настройки");
     let hwnd = unsafe {
         CreateWindowExW(
             Default::default(),
@@ -87,7 +90,7 @@ pub fn show() {
             220,
             160,
             680,
-            470,
+            560,
             HWND(0),
             HMENU(0),
             instance,
@@ -172,7 +175,7 @@ unsafe extern "system" fn settings_proc(
 
 fn create_controls(hwnd: HWND) {
     let (config, _) = config_snapshot();
-    let rows: [(&str, usize, String); 7] = [
+    let rows: [(&str, usize, String); 10] = [
         ("Видео/кадр обоев", ID_ITEM, config.item.clone()),
         ("Элемент заставки", ID_SAVER, config.saver_item.clone()),
         ("Манифест суток", ID_DAY, config.day_manifest.clone()),
@@ -184,6 +187,17 @@ fn create_controls(hwnd: HWND) {
         ),
         ("Кэш, МБ", ID_CACHE, format!("{}", config.cache_limit_mb)),
         ("Режим (live/static/saver)", ID_MODE, config.mode.clone()),
+        (
+            "AirPlay (1 — вкл)",
+            ID_AIRPLAY_ENABLED,
+            format!("{}", config.airplay_enabled as i32),
+        ),
+        (
+            "AirPlay: порт",
+            ID_AIRPLAY_PORT,
+            format!("{}", config.airplay_port),
+        ),
+        ("AirPlay: WASAPI-устройство", ID_AIRPLAY_AUDIO, config.airplay_audio.clone()),
     ];
     for (index, (label, id, value)) in rows.iter().enumerate() {
         let y = 16 + index as i32 * 36;
@@ -199,12 +213,12 @@ fn create_controls(hwnd: HWND) {
         ("Закрыть", ID_CLOSE, 488, 90),
     ];
     for (label, id, x, width) in buttons {
-        button_control(hwnd, label, id, x, 288, width, 30);
+        button_control(hwnd, label, id, x, 396, width, 30);
     }
 
-    let hint = "Пути к элементам и каталогу задаются здесь; состав настроек предварительный.";
-    label_control(hwnd, hint, 16, 326, 630, 20);
-    status_control(hwnd, ID_STATUS, 16, 350, 630, 60);
+    let hint = "Профиль AirPlay (DEXP, OLED55C4RLA.DRUQLJP, PIN 1111) зашит: это проверенная связка. Порт и звуковое устройство можно менять.";
+    label_control(hwnd, hint, 16, 434, 630, 34);
+    status_control(hwnd, ID_STATUS, 16, 472, 630, 60);
 }
 
 fn label_control(parent: HWND, text: &str, x: i32, y: i32, width: i32, height: i32) {
@@ -316,6 +330,22 @@ fn apply(hwnd: HWND) {
         prefetch: current.prefetch,
         primary_only: current.primary_only,
         offline: current.offline,
+        airplay_enabled: matches!(
+            text_of(id(hwnd, ID_AIRPLAY_ENABLED)).trim(),
+            "1" | "true" | "on" | "да"
+        ),
+        airplay_port: text_of(id(hwnd, ID_AIRPLAY_PORT))
+            .trim()
+            .parse()
+            .unwrap_or(current.airplay_port),
+        airplay_audio: {
+            let value = text_of(id(hwnd, ID_AIRPLAY_AUDIO)).trim().to_string();
+            if value.is_empty() {
+                "default".to_string()
+            } else {
+                value
+            }
+        },
     };
     apply_config(config, path);
 }

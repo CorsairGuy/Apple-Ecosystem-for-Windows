@@ -1,0 +1,1378 @@
+/*
+ * dexp-gst-player: the receiver's HLS video window.
+ *
+ * gst-play cannot be driven over a pipe: its keyboard handling is disabled
+ * when stdin is not a terminal, so AirPlay pause and scrub had no way in.
+ * This player keeps the GStreamer pipeline (playbin3 with hlsdemux2 and the
+ * hardware decoder), renders into its own borderless fullscreen window and
+ * adds the control channel the receiver needs:
+ *
+ *   stdin :  pause | resume | seek <seconds> | volume <0..1> | stop
+ *   stdout:  READY
+ *            STREAMS audio=<n> video=<m>   when the stream collection changes
+ *            DURATION <ms>                 when it is first known or changes
+ *            POSITION <ms>                 every 200 ms
+ *            EOS
+ *            ERROR <message>
+ *
+ * Usage: dexp-gst-player <url> [--start=<seconds>] [--audio-device=<id>]
+ *        dexp-gst-player <url> --check      decode without a window (CI)
+ *        dexp-gst-player --notice=drm       show a card instead of video
+ *
+ * The window is Apple TV style: no title bar, no taskbar button, pure black,
+ * video letterboxed and the cursor hidden until the control bar appears.
+ * A separate console is still created by the receiver (the Direct3D sink
+ * needs a normal startup state); it is hidden as soon as the process starts.
+ *
+ * Controls: moving the mouse or pressing a key shows a bar over the video
+ * with play/pause, a seek slider and a volume slider.
+ *
+ *   mouse : click the video      play/pause
+ *           click/drag progress  seek
+ *           click/drag volume    volume
+ *   keys  : Space play/pause, Left/Right -/+10 s, Up/Down volume,
+ *           M mute, Esc close
+ */
+
+#define WIN32_LEAN_AND_MEAN
+#define _WIN32_WINNT 0x0601
+#include <windows.h>
+#include <windowsx.h>
+
+#include <gst/gst.h>
+#include <gst/video/videooverlay.h>
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <wchar.h>
+
+typedef struct {
+  GstElement *pipeline;
+  GstElement *video_sink;
+  GstVideoOverlay *overlay;
+  GMainLoop *loop;
+  HWND window;
+  HFONT title_font;
+  HFONT body_font;
+  HFONT hint_font;
+  gdouble start;
+  gint64 duration;
+  gboolean ended;
+  gboolean check;
+  gboolean notice;
+  gboolean prerolled;
+  /* A sender scrub can arrive before the HLS pipeline prerolled; it is
+   * applied on ASYNC_DONE instead of failing. */
+  gboolean has_pending_seek;
+  gdouble pending_seek;
+  gboolean started;
+  gboolean wait;
+  gint retries;
+  gint focus_tries;
+  gint audio_streams;
+  gint video_streams;
+  gboolean layout_dirty;
+  /* Control bar: its own window above the video, shown on mouse/keyboard
+   * movement and hidden again after a few idle seconds. */
+  HWND controls;
+  HFONT bar_font;
+  gboolean bar_visible;
+  gboolean paused;
+  gboolean muted;
+  gdouble volume;
+  gint dragging; /* 0 none, 1 seek, 2 volume */
+  gint64 hide_at;
+  /* Last pointer position and last painted position: Windows sends
+   * WM_MOUSEMOVE when the bar disappears under a still pointer, and treating
+   * that as activity kept re-showing the bar. */
+  POINT cursor;
+  gboolean has_cursor;
+  gint64 painted_position;
+  RECT play_rect;
+  RECT progress_rect;
+  RECT time_rect;
+  RECT volume_rect;
+  RECT volume_mute_rect;
+} App;
+
+static App *g_app = NULL;
+
+static void show_bar(App *app);
+static void hide_bar(App *app);
+static void toggle_pause(App *app);
+static void seek_relative(App *app, gdouble delta);
+static void change_volume(App *app, gdouble delta);
+static void toggle_mute(App *app);
+static void place_bar(App *app);
+
+/* Startup timing, so "instant" can be measured instead of assumed. */
+static gint64 g_t0 = 0;
+
+static void mark(const char *what) {
+  fprintf(stderr, "TIMING %-10s %4ld ms\n", what,
+          (long)((g_get_monotonic_time() - g_t0) / 1000));
+}
+
+/* ---------------------------------------------------------------- window -- */
+
+static gboolean pump_messages(gpointer data);
+
+/* The receiver runs as a background tray app, so the player it starts never
+ * owns the foreground: Windows' foreground lock drops a plain
+ * SetForegroundWindow and the window ends up behind the sender's window.
+ * Take it explicitly: open the lock for the moment of the call (the user's
+ * setting is restored right after), attach to the current foreground thread,
+ * tap Alt (the shell treats that as the user granting focus) and only then
+ * raise and activate the window. */
+static void take_foreground(HWND window) {
+  if (!window)
+    return;
+  if (GetForegroundWindow() == window)
+    return;
+
+  DWORD lock_timeout = 0;
+  SystemParametersInfoW(SPI_GETFOREGROUNDLOCKTIMEOUT, 0, &lock_timeout, 0);
+  SystemParametersInfoW(SPI_SETFOREGROUNDLOCKTIMEOUT, 0, NULL,
+                        SPIF_SENDCHANGE);
+
+  HWND previous = GetForegroundWindow();
+  DWORD previous_thread =
+      previous ? GetWindowThreadProcessId(previous, NULL) : 0;
+  DWORD thread = GetCurrentThreadId();
+  BOOL attached = FALSE;
+  if (previous_thread && previous_thread != thread)
+    attached = AttachThreadInput(thread, previous_thread, TRUE);
+
+  keybd_event(VK_MENU, 0, KEYEVENTF_EXTENDEDKEY, 0);
+  keybd_event(VK_MENU, 0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, 0);
+
+  SetWindowPos(window, HWND_TOP, 0, 0, 0, 0,
+               SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+  BringWindowToTop(window);
+  SetForegroundWindow(window);
+  SetActiveWindow(window);
+  SetFocus(window);
+
+  if (attached)
+    AttachThreadInput(thread, previous_thread, FALSE);
+  SystemParametersInfoW(SPI_SETFOREGROUNDLOCKTIMEOUT, 0,
+                        (PVOID)(UINT_PTR)lock_timeout, SPIF_SENDCHANGE);
+}
+
+/* The console the receiver gives us is created after the window and can take
+ * the foreground while it exists; a few short retries win it back and stop as
+ * soon as the window is in front. */
+static gboolean refocus(gpointer data) {
+  App *app = data;
+  if (!app->window)
+    return G_SOURCE_REMOVE;
+  if (GetForegroundWindow() == app->window) {
+    fprintf(stderr, "FOCUS foreground after %d retries\n", app->focus_tries);
+    return G_SOURCE_REMOVE;
+  }
+  if (app->focus_tries >= 10) {
+    fprintf(stderr, "FOCUS still in background\n");
+    return G_SOURCE_REMOVE;
+  }
+  app->focus_tries++;
+  take_foreground(app->window);
+  return G_SOURCE_CONTINUE;
+}
+
+static void paint_notice(App *app, HDC dc) {
+  RECT client;
+  GetClientRect(app->window, &client);
+  HBRUSH black = CreateSolidBrush(RGB(0, 0, 0));
+  FillRect(dc, &client, black);
+  DeleteObject(black);
+
+  SetBkMode(dc, TRANSPARENT);
+  SetTextColor(dc, RGB(245, 245, 247));
+
+  gint centre = client.bottom / 2;
+  RECT title = {0, centre - 90, client.right, centre - 30};
+  SelectObject(dc, app->title_font);
+  DrawTextW(dc, L"Защищённый контент", -1, &title,
+            DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+
+  SelectObject(dc, app->body_font);
+  RECT first = {0, centre - 10, client.right, centre + 24};
+  DrawTextW(dc, L"Этот фильм защищён FairPlay DRM.", -1, &first,
+            DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+  RECT second = {0, centre + 24, client.right, centre + 58};
+  DrawTextW(dc, L"Приёмник не может его расшифровать.", -1, &second,
+            DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+
+  SelectObject(dc, app->hint_font);
+  SetTextColor(dc, RGB(142, 142, 147));
+  RECT hint = {0, client.bottom - 120, client.right, client.bottom - 80};
+  DrawTextW(dc, L"Ограничение задаёт сам контент, а не подключение.", -1, &hint,
+            DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+}
+
+/* Shown while the pipeline prerolls, so the window is never a dead black
+ * rectangle: the message pump keeps running and the mark says what it is. */
+static void paint_loading(App *app, HDC dc) {
+  RECT client;
+  GetClientRect(app->window, &client);
+  HBRUSH black = CreateSolidBrush(RGB(0, 0, 0));
+  FillRect(dc, &client, black);
+  DeleteObject(black);
+  SetBkMode(dc, TRANSPARENT);
+  SetTextColor(dc, RGB(134, 134, 139));
+  SelectObject(dc, app->title_font);
+  DrawTextW(dc, L"AirPlay", -1, &client,
+            DT_CENTER | DT_SINGLELINE | DT_VCENTER);
+}
+
+/* The bar belongs to the pointer, not to window messages: d3d11videosink
+ * draws into its own child window, so a move across the picture never reaches
+ * WM_MOUSEMOVE of this window. Poll the pointer, and treat only a real
+ * position change as activity. */
+static void pointer_activity(App *app) {
+  if (!app || !app->window)
+    return;
+  POINT cursor;
+  if (!GetCursorPos(&cursor))
+    return;
+  if (app->has_cursor && cursor.x == app->cursor.x && cursor.y == app->cursor.y)
+    return;
+  app->cursor = cursor;
+  app->has_cursor = TRUE;
+  RECT client;
+  GetClientRect(app->window, &client);
+  POINT origin = {0, 0};
+  ClientToScreen(app->window, &origin);
+  if (cursor.x < origin.x || cursor.y < origin.y ||
+      cursor.x >= origin.x + client.right || cursor.y >= origin.y + client.bottom)
+    return;
+  show_bar(app);
+}
+
+static gboolean pointer_tick(gpointer data) {
+  App *app = data;
+  if (!app->started || app->notice)
+    return G_SOURCE_CONTINUE;
+  pointer_activity(app);
+  return G_SOURCE_CONTINUE;
+}
+
+static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT message, WPARAM wparam,
+                                 LPARAM lparam) {
+  App *app = g_app;
+  switch (message) {
+  case WM_ERASEBKGND: {
+    RECT client;
+    GetClientRect(hwnd, &client);
+    FillRect((HDC)wparam, &client, (HBRUSH)GetStockObject(BLACK_BRUSH));
+    return 1;
+  }
+  case WM_PAINT: {
+    PAINTSTRUCT paint;
+    HDC dc = BeginPaint(hwnd, &paint);
+    if (app && app->notice)
+      paint_notice(app, dc);
+    else if (app && !app->started)
+      paint_loading(app, dc);
+    EndPaint(hwnd, &paint);
+    return 0;
+  }
+  case WM_SETCURSOR:
+    /* No pointer over the video; it comes back with the control bar. */
+    SetCursor(app && app->bar_visible ? LoadCursor(NULL, IDC_ARROW) : NULL);
+    return TRUE;
+  case WM_MOUSEMOVE:
+    if (app)
+      pointer_activity(app);
+    SetCursor(app && app->bar_visible ? LoadCursor(NULL, IDC_ARROW) : NULL);
+    return TRUE;
+  case WM_MOUSEWHEEL:
+    /* The wheel is the third volume path next to the bar and Up/Down. */
+    if (app)
+      change_volume(app, GET_WHEEL_DELTA_WPARAM(wparam) > 0 ? 0.05 : -0.05);
+    return 0;
+  case WM_LBUTTONDOWN:
+    if (app)
+      toggle_pause(app);
+    return 0;
+  case WM_SIZE:
+    if (app) {
+      app->layout_dirty = TRUE;
+      if (app->bar_visible)
+        place_bar(app);
+    }
+    return 0;
+  case WM_KEYDOWN:
+    if (!app)
+      break;
+    if (wparam == VK_ESCAPE) {
+      DestroyWindow(hwnd);
+      return 0;
+    }
+    if (lparam & (1 << 30))
+      return 0; /* keyboard auto-repeat must not flip a toggle eighty times */
+    switch (wparam) {
+    case VK_SPACE:
+      toggle_pause(app);
+      return 0;
+    case VK_LEFT:
+      seek_relative(app, -10.0);
+      return 0;
+    case VK_RIGHT:
+      seek_relative(app, 10.0);
+      return 0;
+    case VK_UP:
+      change_volume(app, 0.05);
+      return 0;
+    case VK_DOWN:
+      change_volume(app, -0.05);
+      return 0;
+    case 'M':
+      toggle_mute(app);
+      return 0;
+    default:
+      break;
+    }
+    break;
+  case WM_CLOSE:
+    DestroyWindow(hwnd);
+    return 0;
+  case WM_DESTROY:
+    PostQuitMessage(0);
+    return 0;
+  default:
+    break;
+  }
+  return DefWindowProcW(hwnd, message, wparam, lparam);
+}
+
+/* -------------------------------------------------------------- controls -- */
+
+static gint64 now_ms(void) { return g_get_monotonic_time() / 1000; }
+
+static void format_time(gint64 ms, wchar_t *out, size_t size) {
+  if (ms < 0)
+    ms = 0;
+  gint64 total = ms / 1000;
+  gint64 hours = total / 3600;
+  gint64 minutes = (total / 60) % 60;
+  gint64 seconds = total % 60;
+  if (hours > 0)
+    swprintf(out, size, L"%lld:%02lld:%02lld", (long long)hours,
+             (long long)minutes, (long long)seconds);
+  else
+    swprintf(out, size, L"%lld:%02lld", (long long)minutes, (long long)seconds);
+}
+
+static gint64 player_position(App *app) {
+  gint64 position = 0;
+  if (app->pipeline &&
+      gst_element_query_position(app->pipeline, GST_FORMAT_TIME, &position))
+    position /= GST_MSECOND;
+  else
+    position = 0;
+  if (position < 0)
+    position = 0;
+  /* A seek the HLS demuxer could not perform made GStreamer answer with a
+   * position far past the media; the sender turned that into a broken
+   * scrubber and stopped updating its UI. Never report past the end. */
+  if (app->duration > 0 && position > app->duration)
+    position = app->duration;
+  return position;
+}
+
+static void seek_absolute(App *app, gdouble seconds) {
+  if (!app->pipeline)
+    return;
+  if (seconds < 0.0)
+    seconds = 0.0;
+  if (app->duration > 0 && seconds * 1000.0 > (gdouble)app->duration)
+    seconds = (gdouble)app->duration / 1000.0;
+  /* Seeking a pipeline that is still prerolling returns FALSE and the
+   * position would fall back to the old one; remember the target. */
+  if (!app->prerolled) {
+    app->has_pending_seek = TRUE;
+    app->pending_seek = seconds;
+    return;
+  }
+  if (!gst_element_seek_simple(app->pipeline, GST_FORMAT_TIME,
+                               GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_ACCURATE,
+                               (gint64)(seconds * GST_SECOND)))
+    fprintf(stderr, "SEEK failed at %.3f s\n", seconds);
+}
+
+static void set_paused(App *app, gboolean paused) {
+  if (!app->pipeline)
+    return;
+  if (app->paused != paused) {
+    app->paused = paused;
+    /* The receiver reports this in /playback-info, so a pause made on the TV
+     * panel is visible on the iPhone as well. */
+    printf("PAUSED %d\n", paused ? 1 : 0);
+    fflush(stdout);
+  }
+  gst_element_set_state(app->pipeline,
+                        paused ? GST_STATE_PAUSED : GST_STATE_PLAYING);
+}
+
+static void toggle_pause(App *app) {
+  if (!app || !app->pipeline || !app->started)
+    return;
+  set_paused(app, !app->paused);
+  show_bar(app);
+}
+
+static void seek_relative(App *app, gdouble delta) {
+  if (!app || !app->pipeline)
+    return;
+  gdouble position = (gdouble)player_position(app) / 1000.0;
+  seek_absolute(app, position + delta);
+  show_bar(app);
+}
+
+static void apply_volume(App *app) {
+  if (!app->pipeline)
+    return;
+  g_object_set(app->pipeline, "volume", app->muted ? 0.0 : app->volume, NULL);
+}
+
+static void change_volume(App *app, gdouble delta) {
+  if (!app)
+    return;
+  app->muted = FALSE;
+  app->volume += delta;
+  if (app->volume < 0.0)
+    app->volume = 0.0;
+  if (app->volume > 1.0)
+    app->volume = 1.0;
+  apply_volume(app);
+  show_bar(app);
+}
+
+static void toggle_mute(App *app) {
+  if (!app)
+    return;
+  app->muted = !app->muted;
+  apply_volume(app);
+  show_bar(app);
+}
+
+/* The bar is a strip near the bottom edge of the video window. */
+static RECT bar_rect(App *app) {
+  RECT client;
+  RECT bar;
+  GetClientRect(app->window, &client);
+  gint width = client.right - client.left;
+  gint height = client.bottom - client.top;
+  gint bar_width = width - 160;
+  if (bar_width > 1000)
+    bar_width = 1000;
+  if (bar_width < 420)
+    bar_width = width - 80;
+  if (bar_width < 200)
+    bar_width = width;
+  bar.left = (width - bar_width) / 2;
+  bar.right = bar.left + bar_width;
+  bar.bottom = height - 48;
+  bar.top = bar.bottom - 64;
+  return bar;
+}
+
+static void controls_layout(App *app) {
+  RECT client;
+  GetClientRect(app->controls, &client);
+  gint width = client.right - client.left;
+  gint height = client.bottom - client.top;
+  gint pad = 16;
+  gint size = 36;
+  gint top = (height - size) / 2;
+  gint x = pad;
+  gint time_width = 150;
+  gint volume_width = 130;
+  gint gap = 14;
+  app->play_rect.left = x;
+  app->play_rect.top = top;
+  app->play_rect.right = x + size;
+  app->play_rect.bottom = top + size;
+  x += size + 16;
+  gint progress_width =
+      width - pad - x - time_width - volume_width - 2 * gap - pad;
+  if (progress_width < 80)
+    progress_width = 80;
+  app->progress_rect.left = x;
+  app->progress_rect.right = x + progress_width;
+  app->progress_rect.top = top;
+  app->progress_rect.bottom = top + size;
+  x += progress_width + gap;
+  app->time_rect.left = x;
+  app->time_rect.right = x + time_width;
+  app->time_rect.top = top;
+  app->time_rect.bottom = top + size;
+  app->volume_rect.right = width - pad;
+  app->volume_rect.left = app->volume_rect.right - volume_width;
+  app->volume_rect.top = top;
+  app->volume_rect.bottom = top + size;
+  /* The speaker glyph takes the first 18 px of the volume area. */
+  app->volume_mute_rect.left = app->volume_rect.left;
+  app->volume_mute_rect.right = app->volume_rect.left + 18;
+  app->volume_mute_rect.top = app->volume_rect.top;
+  app->volume_mute_rect.bottom = app->volume_rect.bottom;
+}
+
+static void place_bar(App *app) {
+  if (!app->window || !app->controls)
+    return;
+  RECT bar = bar_rect(app);
+  POINT origin = {0, 0};
+  ClientToScreen(app->window, &origin);
+  controls_layout(app);
+  RECT wanted = {origin.x + bar.left, origin.y + bar.top,
+                 origin.x + bar.right, origin.y + bar.bottom};
+  RECT current;
+  GetWindowRect(app->controls, &current);
+  /* Moving the popup on every mouse message made Windows drop and recreate
+   * it under the pointer; that was the visible flicker. */
+  if (IsWindowVisible(app->controls) && EqualRect(&current, &wanted))
+    return;
+  SetWindowPos(app->controls, HWND_TOP, wanted.left, wanted.top,
+               wanted.right - wanted.left, wanted.bottom - wanted.top,
+               SWP_NOACTIVATE | SWP_SHOWWINDOW);
+}
+
+static gdouble fraction_at(RECT track, gint x) {
+  gint width = track.right - track.left;
+  if (width <= 0)
+    return 0.0;
+  gdouble fraction = (gdouble)(x - track.left) / (gdouble)width;
+  if (fraction < 0.0)
+    fraction = 0.0;
+  if (fraction > 1.0)
+    fraction = 1.0;
+  return fraction;
+}
+
+static void seek_from_x(App *app, gint x) {
+  if (app->duration <= 0)
+    return;
+  gdouble fraction = fraction_at(app->progress_rect, x);
+  seek_absolute(app, (gdouble)app->duration / 1000.0 * fraction);
+  InvalidateRect(app->controls, NULL, TRUE);
+}
+
+static void volume_from_x(App *app, gint x) {
+  RECT track = app->volume_rect;
+  track.left += 18; /* the speaker glyph is not part of the slider */
+  app->volume = fraction_at(track, x);
+  app->muted = app->volume <= 0.0;
+  apply_volume(app);
+  InvalidateRect(app->controls, NULL, TRUE);
+}
+
+static void paint_controls(App *app, HDC dc) {
+  RECT client;
+  GetClientRect(app->controls, &client);
+  HBRUSH background = CreateSolidBrush(RGB(22, 22, 24));
+  FillRect(dc, &client, background);
+  DeleteObject(background);
+
+  HPEN edge = CreatePen(PS_SOLID, 1, RGB(64, 64, 68));
+  HGDIOBJ edge_old = SelectObject(dc, edge);
+  HGDIOBJ null_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+  Rectangle(dc, client.left, client.top, client.right, client.bottom);
+  SelectObject(dc, null_brush);
+  SelectObject(dc, edge_old);
+  DeleteObject(edge);
+
+  HBRUSH light = CreateSolidBrush(RGB(245, 245, 247));
+  HGDIOBJ brush_old = SelectObject(dc, light);
+
+  RECT button = app->play_rect;
+  if (app->paused) {
+    POINT triangle[3] = {{button.left + 12, button.top + 9},
+                         {button.left + 12, button.bottom - 9},
+                         {button.right - 9, (button.top + button.bottom) / 2}};
+    Polygon(dc, triangle, 3);
+  } else {
+    RECT left = {button.left + 11, button.top + 9, button.left + 16,
+                 button.bottom - 9};
+    RECT right = {button.right - 16, button.top + 9, button.right - 11,
+                  button.bottom - 9};
+    FillRect(dc, &left, light);
+    FillRect(dc, &right, light);
+  }
+
+  gint64 position = player_position(app);
+  gdouble fraction = 0.0;
+  if (app->duration > 0)
+    fraction = (gdouble)position / (gdouble)app->duration;
+  if (fraction < 0.0)
+    fraction = 0.0;
+  if (fraction > 1.0)
+    fraction = 1.0;
+  RECT track = app->progress_rect;
+  gint middle = (track.top + track.bottom) / 2;
+  gint knob = track.left + (gint)((track.right - track.left) * fraction);
+  HPEN rest = CreatePen(PS_SOLID, 4, RGB(88, 88, 94));
+  HPEN played = CreatePen(PS_SOLID, 4, RGB(245, 245, 247));
+  HGDIOBJ pen_old = SelectObject(dc, rest);
+  MoveToEx(dc, track.left, middle, NULL);
+  LineTo(dc, track.right, middle);
+  SelectObject(dc, played);
+  MoveToEx(dc, track.left, middle, NULL);
+  LineTo(dc, knob, middle);
+  Ellipse(dc, knob - 7, middle - 7, knob + 7, middle + 7);
+  SelectObject(dc, pen_old);
+  DeleteObject(played);
+  DeleteObject(rest);
+
+  wchar_t elapsed[16];
+  wchar_t total[16];
+  wchar_t label[64];
+  format_time(position, elapsed, G_N_ELEMENTS(elapsed));
+  format_time(app->duration, total, G_N_ELEMENTS(total));
+  swprintf(label, G_N_ELEMENTS(label), L"%ls / %ls", elapsed, total);
+  SetBkMode(dc, TRANSPARENT);
+  SetTextColor(dc, RGB(198, 198, 204));
+  SelectObject(dc, app->bar_font);
+  DrawTextW(dc, label, -1, &app->time_rect,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+  RECT volume = app->volume_rect;
+  gint centre = (volume.top + volume.bottom) / 2;
+  POINT horn[5] = {{volume.left, centre - 3},
+                   {volume.left + 5, centre - 3},
+                   {volume.left + 11, centre - 9},
+                   {volume.left + 11, centre + 9},
+                   {volume.left + 5, centre + 3}};
+  Polygon(dc, horn, 5);
+  SelectObject(dc, brush_old);
+
+  gint volume_left = volume.left + 18;
+  gdouble level = app->muted ? 0.0 : app->volume;
+  gint volume_knob = volume_left + (gint)((volume.right - volume_left) * level);
+  HPEN volume_rest = CreatePen(PS_SOLID, 4, RGB(88, 88, 94));
+  HPEN volume_fill = CreatePen(PS_SOLID, 4, RGB(245, 245, 247));
+  HGDIOBJ volume_old = SelectObject(dc, volume_rest);
+  MoveToEx(dc, volume_left, centre, NULL);
+  LineTo(dc, volume.right, centre);
+  SelectObject(dc, volume_fill);
+  MoveToEx(dc, volume_left, centre, NULL);
+  LineTo(dc, volume_knob, centre);
+  SelectObject(dc, volume_old);
+  DeleteObject(volume_fill);
+  DeleteObject(volume_rest);
+  DeleteObject(light);
+}
+
+static LRESULT CALLBACK controls_proc(HWND hwnd, UINT message, WPARAM wparam,
+                                      LPARAM lparam) {
+  App *app = g_app;
+  switch (message) {
+  case WM_MOUSEACTIVATE:
+    /* Clicks must not move keyboard focus off the video window. */
+    return MA_NOACTIVATE;
+  case WM_ERASEBKGND:
+    return 1;
+  case WM_PAINT: {
+    PAINTSTRUCT paint;
+    HDC dc = BeginPaint(hwnd, &paint);
+    if (app && app->bar_visible)
+      paint_controls(app, dc);
+    else {
+      RECT client;
+      GetClientRect(hwnd, &client);
+      FillRect(dc, &client, (HBRUSH)GetStockObject(BLACK_BRUSH));
+    }
+    EndPaint(hwnd, &paint);
+    return 0;
+  }
+  case WM_SETCURSOR:
+    SetCursor(LoadCursor(NULL, IDC_ARROW));
+    return TRUE;
+  case WM_MOUSEMOVE: {
+    if (!app)
+      break;
+    app->hide_at = now_ms() + 4000;
+    gint x = GET_X_LPARAM(lparam);
+    if (app->dragging == 1)
+      seek_from_x(app, x);
+    else if (app->dragging == 2)
+      volume_from_x(app, x);
+    return 0;
+  }
+  case WM_LBUTTONDOWN: {
+    if (!app)
+      break;
+    POINT point = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+    app->hide_at = now_ms() + 4000;
+    if (PtInRect(&app->play_rect, point)) {
+      toggle_pause(app);
+    } else if (PtInRect(&app->progress_rect, point)) {
+      app->dragging = 1;
+      SetCapture(hwnd);
+      seek_from_x(app, point.x);
+    } else if (PtInRect(&app->volume_rect, point)) {
+      app->dragging = 2;
+      SetCapture(hwnd);
+      volume_from_x(app, point.x);
+    }
+    InvalidateRect(hwnd, NULL, TRUE);
+    return 0;
+  }
+  case WM_LBUTTONUP:
+    if (app)
+      app->dragging = 0;
+    ReleaseCapture();
+    InvalidateRect(hwnd, NULL, TRUE);
+    return 0;
+  default:
+    break;
+  }
+  return DefWindowProcW(hwnd, message, wparam, lparam);
+}
+
+static HWND create_controls(App *app) {
+  HINSTANCE instance = GetModuleHandleW(NULL);
+  static const wchar_t *class_name = L"AirPlayPlayerControls";
+  WNDCLASSW class;
+  memset(&class, 0, sizeof class);
+  class.lpfnWndProc = controls_proc;
+  class.hInstance = instance;
+  class.lpszClassName = class_name;
+  class.hCursor = LoadCursor(NULL, IDC_ARROW);
+  if (!RegisterClassW(&class) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
+    return NULL;
+  /* Owned by the video window, so it stays above it without being topmost. */
+  return CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class_name, L" ",
+                         WS_POPUP, 0, 0, 0, 0, app->window, NULL, instance,
+                         NULL);
+}
+
+static void show_bar(App *app) {
+  if (!app || !app->controls || !app->started || app->notice)
+    return;
+  place_bar(app);
+  if (!app->bar_visible) {
+    app->bar_visible = TRUE;
+    ShowWindow(app->controls, SW_SHOWNOACTIVATE);
+  }
+  app->hide_at = now_ms() + 4000;
+  SetCursor(LoadCursor(NULL, IDC_ARROW));
+  InvalidateRect(app->controls, NULL, TRUE);
+}
+
+static void hide_bar(App *app) {
+  if (!app || !app->bar_visible)
+    return;
+  app->bar_visible = FALSE;
+  app->dragging = 0;
+  ShowWindow(app->controls, SW_HIDE);
+  SetCursor(NULL);
+}
+
+static gboolean bar_tick(gpointer data) {
+  App *app = data;
+  if (app->bar_visible) {
+    if (!app->dragging && now_ms() > app->hide_at)
+      hide_bar(app);
+    else {
+      /* Repaint only when the picture moved: five full repaints a second
+       * made the strip look like it was blinking on its own. */
+      gint64 position = player_position(app);
+      if (app->dragging || position != app->painted_position) {
+        app->painted_position = position;
+        InvalidateRect(app->controls, NULL, FALSE);
+      }
+    }
+  }
+  return G_SOURCE_CONTINUE;
+}
+
+static HFONT make_font(int points, int weight) {
+  return CreateFontW(-MulDiv(points, GetDeviceCaps(GetDC(NULL), LOGPIXELSY), 72),
+                     0, 0, 0, weight, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                     OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                     VARIABLE_PITCH | FF_SWISS, L"Segoe UI");
+}
+
+/* A borderless window covering the monitor under the pointer. */
+static HWND create_window(App *app, const wchar_t *title) {
+  HINSTANCE instance = GetModuleHandleW(NULL);
+  static const wchar_t *class_name = L"AirPlayPlayerWindow";
+  WNDCLASSW class;
+  memset(&class, 0, sizeof class);
+  class.lpfnWndProc = wnd_proc;
+  class.hInstance = instance;
+  class.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
+  class.lpszClassName = class_name;
+  class.hCursor = NULL;
+  if (!RegisterClassW(&class) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
+    return NULL;
+
+  POINT cursor;
+  GetCursorPos(&cursor);
+  HMONITOR monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY);
+  MONITORINFO info;
+  memset(&info, 0, sizeof info);
+  info.cbSize = sizeof info;
+  if (!GetMonitorInfoW(monitor, &info))
+    return NULL;
+
+  HWND window = CreateWindowExW(
+      WS_EX_TOOLWINDOW /* no taskbar button, like a TV overlay */, class_name,
+      title, WS_POPUP | WS_VISIBLE, info.rcMonitor.left, info.rcMonitor.top,
+      info.rcMonitor.right - info.rcMonitor.left,
+      info.rcMonitor.bottom - info.rcMonitor.top, NULL, NULL, instance, NULL);
+  if (!window)
+    return NULL;
+  ShowWindow(window, SW_SHOW);
+  GetCursorPos(&app->cursor);
+  app->has_cursor = TRUE;
+  take_foreground(window);
+  g_timeout_add(150, refocus, app);
+
+  app->title_font = make_font(24, FW_SEMIBOLD);
+  app->body_font = make_font(14, FW_NORMAL);
+  app->hint_font = make_font(10, FW_NORMAL);
+  app->bar_font = make_font(11, FW_NORMAL);
+  app->controls = create_controls(app);
+  /* Paint the mark now: the main loop starts a few milliseconds later, and
+   * the window must never sit there unpainted. */
+  UpdateWindow(window);
+  mark("window");
+  return window;
+}
+
+static gboolean pump_messages(gpointer data) {
+  App *app = data;
+  MSG message;
+  while (PeekMessageW(&message, NULL, 0, 0, PM_REMOVE)) {
+    if (message.message == WM_QUIT) {
+      g_main_loop_quit(app->loop);
+      return G_SOURCE_CONTINUE;
+    }
+    TranslateMessage(&message);
+    DispatchMessageW(&message);
+  }
+  return G_SOURCE_CONTINUE;
+}
+
+/* ----------------------------------------------------------------- video -- */
+
+static void video_size(App *app, gint *width, gint *height) {
+  *width = 0;
+  *height = 0;
+  if (!app->video_sink)
+    return;
+  GstPad *pad = gst_element_get_static_pad(app->video_sink, "sink");
+  if (!pad)
+    return;
+  GstCaps *caps = gst_pad_get_current_caps(pad);
+  if (caps) {
+    GstStructure *structure = gst_caps_get_structure(caps, 0);
+    gst_structure_get_int(structure, "width", width);
+    gst_structure_get_int(structure, "height", height);
+    gst_caps_unref(caps);
+  }
+  gst_object_unref(pad);
+}
+
+/* The sink may create its own child window; its size is what the picture is
+ * actually drawn into, whatever render rectangle we asked for. */
+static BOOL CALLBACK log_child_window(HWND child, LPARAM data) {
+  (void)data;
+  RECT rect;
+  GetWindowRect(child, &rect);
+  wchar_t class_name[64] = {0};
+  GetClassNameW(child, class_name, 63);
+  fprintf(stderr, "CHILD hwnd=%p class=%ls size=%ldx%ld\n", (void *)child,
+          class_name, (long)(rect.right - rect.left),
+          (long)(rect.bottom - rect.top));
+  return TRUE;
+}
+
+/* Keep the picture inside the panel without stretching it. */
+static void apply_layout(App *app) {
+  if (!app->overlay || !app->window)
+    return;
+  RECT client;
+  GetClientRect(app->window, &client);
+  gint canvas_width = client.right - client.left;
+  gint canvas_height = client.bottom - client.top;
+  if (canvas_width <= 0 || canvas_height <= 0)
+    return;
+  gint x = 0, y = 0, width = canvas_width, height = canvas_height;
+  gint source_width = 0, source_height = 0;
+  video_size(app, &source_width, &source_height);
+  if (source_width > 0 && source_height > 0) {
+    gdouble horizontal = (gdouble)canvas_width / source_width;
+    gdouble vertical = (gdouble)canvas_height / source_height;
+    gdouble scale = horizontal < vertical ? horizontal : vertical;
+    width = (gint)(source_width * scale + 0.5);
+    height = (gint)(source_height * scale + 0.5);
+    x = (canvas_width - width) / 2;
+    y = (canvas_height - height) / 2;
+  }
+  gboolean rect_api = gst_video_overlay_set_render_rectangle(
+      app->overlay, x, y, width, height);
+  /* d3d11videosink (1.24+) also exposes the region as a property; the
+   * overlay call alone can be ignored while it keeps drawing at the video's
+   * native size (a 1080p frame in a 4K window was a quarter-screen picture). */
+  gboolean rect_prop = FALSE;
+  if (app->video_sink &&
+      g_object_class_find_property(G_OBJECT_GET_CLASS(app->video_sink),
+                                   "render-rectangle")) {
+    GValue rect = G_VALUE_INIT;
+    g_value_init(&rect, GST_TYPE_ARRAY);
+    const gint parts[4] = {x, y, width, height};
+    for (int i = 0; i < 4; i++) {
+      GValue part = G_VALUE_INIT;
+      g_value_init(&part, G_TYPE_INT);
+      g_value_set_int(&part, parts[i]);
+      gst_value_array_append_value(&rect, &part);
+      g_value_unset(&part);
+    }
+    g_object_set_property(G_OBJECT(app->video_sink), "render-rectangle", &rect);
+    g_value_unset(&rect);
+    rect_prop = TRUE;
+  }
+  fprintf(stderr, "RECT sink=%s api=%d prop=%d\n",
+          app->video_sink ? GST_ELEMENT_NAME(app->video_sink) : "none",
+          rect_api, rect_prop);
+  gst_video_overlay_expose(app->overlay);
+  fprintf(stderr, "WINDOW client=%dx%d caps=%dx%d rect=%d,%d,%dx%d sink=%s\n",
+          canvas_width, canvas_height, source_width, source_height, x, y,
+          width, height,
+          app->video_sink ? GST_ELEMENT_NAME(app->video_sink) : "none");
+  EnumChildWindows(app->window, log_child_window, 0);
+}
+
+static void attach_overlay(App *app, GstElement *sink) {
+  if (!sink || !GST_IS_VIDEO_OVERLAY(sink))
+    return;
+  app->overlay = GST_VIDEO_OVERLAY(sink);
+  gst_video_overlay_set_window_handle(app->overlay, (guintptr)app->window);
+  if (g_object_class_find_property(G_OBJECT_GET_CLASS(sink),
+                                   "force-aspect-ratio"))
+    g_object_set(sink, "force-aspect-ratio", TRUE, NULL);
+  app->layout_dirty = TRUE;
+}
+
+static GstElement *make_video_sink(App *app) {
+  static const char *names[] = {"d3d11videosink", "glimagesink", "autovideosink",
+                                NULL};
+  for (int i = 0; names[i]; i++) {
+    GstElement *sink = gst_element_factory_make(names[i], "dexp-video");
+    if (!sink)
+      continue;
+    attach_overlay(app, sink);
+    return sink;
+  }
+  return NULL;
+}
+
+static GstElement *make_audio_sink(const char *device) {
+  GstElement *sink = gst_element_factory_make("wasapisink", "dexp-audio");
+  if (!sink)
+    sink = gst_element_factory_make("autoaudiosink", "dexp-audio");
+  if (sink && device && g_object_class_find_property(G_OBJECT_GET_CLASS(sink),
+                                                    "device"))
+    g_object_set(sink, "device", device, NULL);
+  return sink;
+}
+
+/* ------------------------------------------------------------ diagnostics -- */
+
+/* How many audio and video tracks the demuxer actually exposed. This is the
+ * measurement that tells a silent video (audio=0) from a working one. */
+static void report_streams(App *app, GstStreamCollection *collection) {
+  if (!collection)
+    return;
+  guint audio = 0;
+  guint video = 0;
+  for (guint index = 0; index < gst_stream_collection_get_size(collection);
+       index++) {
+    GstStream *stream = gst_stream_collection_get_stream(collection, index);
+    GstStreamType type = gst_stream_get_stream_type(stream);
+    if (type & GST_STREAM_TYPE_AUDIO)
+      audio++;
+    else if (type & GST_STREAM_TYPE_VIDEO)
+      video++;
+  }
+  if ((gint)audio == app->audio_streams && (gint)video == app->video_streams)
+    return;
+  app->audio_streams = (gint)audio;
+  app->video_streams = (gint)video;
+  printf("STREAMS audio=%u video=%u\n", audio, video);
+  fflush(stdout);
+}
+
+/* --------------------------------------------------------------- control -- */
+
+static void quit_main(App *app) {
+  if (app->loop)
+    g_main_loop_quit(app->loop);
+}
+
+/* The master playlist is served only after the receiver has talked to the
+ * sender; until then the window stays up and the pipeline is retried. */
+static gboolean retry_playback(gpointer data) {
+  App *app = data;
+  if (app->ended || !app->pipeline)
+    return G_SOURCE_REMOVE;
+  gst_element_set_state(app->pipeline, GST_STATE_PAUSED);
+  return G_SOURCE_REMOVE;
+}
+
+static gboolean bus_message(GstBus *bus, GstMessage *message, gpointer data) {
+  App *app = data;
+  (void)bus;
+  switch (GST_MESSAGE_TYPE(message)) {
+  case GST_MESSAGE_ASYNC_DONE:
+    if (!app->prerolled && app->pipeline) {
+      app->prerolled = TRUE;
+      gdouble start = app->has_pending_seek ? app->pending_seek : app->start;
+      app->has_pending_seek = FALSE;
+      if (start > 0.0)
+        gst_element_seek_simple(app->pipeline, GST_FORMAT_TIME,
+                                GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_ACCURATE,
+                                (gint64)(start * GST_SECOND));
+      app->layout_dirty = TRUE;
+      gst_element_set_state(app->pipeline, GST_STATE_PLAYING);
+      app->started = TRUE;
+      app->paused = FALSE;
+      mark("prerolled");
+    }
+    break;
+  case GST_MESSAGE_STREAM_COLLECTION: {
+    GstStreamCollection *collection = NULL;
+    gst_message_parse_stream_collection(message, &collection);
+    if (collection) {
+      report_streams(app, collection);
+      gst_object_unref(collection);
+    }
+    break;
+  }
+  case GST_MESSAGE_EOS:
+    printf("EOS\n");
+    fflush(stdout);
+    hide_bar(app);
+    app->ended = TRUE;
+    quit_main(app);
+    break;
+  case GST_MESSAGE_ERROR: {
+    GError *error = NULL;
+    gchar *debug = NULL;
+    gst_message_parse_error(message, &error, &debug);
+    /* `--wait`: while the receiver is still fetching the playlists the local
+     * master answers 404. That is not a failure, so keep the window and ask
+     * again shortly instead of quitting on the first try. */
+    const gboolean fatal = error && error->domain == GST_CORE_ERROR &&
+                           error->code == GST_CORE_ERROR_MISSING_PLUGIN;
+    if (app->wait && !app->started && app->retries < 80 && !fatal) {
+      app->retries++;
+      fprintf(stderr, "WAIT retry %d: %s\n", app->retries,
+              error ? error->message : "unknown");
+      gst_element_set_state(app->pipeline, GST_STATE_NULL);
+      g_timeout_add(250, retry_playback, app);
+      g_clear_error(&error);
+      g_free(debug);
+      break;
+    }
+    printf("ERROR %s\n", error ? error->message : "unknown");
+    fflush(stdout);
+    g_clear_error(&error);
+    g_free(debug);
+    app->ended = TRUE;
+    quit_main(app);
+    break;
+  }
+  case GST_MESSAGE_STATE_CHANGED:
+    break;
+  case GST_MESSAGE_ELEMENT: {
+    const GstStructure *structure = gst_message_get_structure(message);
+    const gchar *name = gst_structure_get_name(structure);
+    if (!strcmp(name, "prepare-window-handle")) {
+      GstElement *sink = GST_ELEMENT(GST_MESSAGE_SRC(message));
+      attach_overlay(app, sink);
+    }
+    break;
+  }
+  case GST_MESSAGE_APPLICATION: {
+    const GstStructure *structure = gst_message_get_structure(message);
+    const gchar *name = gst_structure_get_name(structure);
+    if (!strcmp(name, "dexp-pause")) {
+      gst_element_set_state(app->pipeline, GST_STATE_PAUSED);
+    } else if (!strcmp(name, "dexp-resume")) {
+      gst_element_set_state(app->pipeline, GST_STATE_PLAYING);
+    } else if (!strcmp(name, "dexp-seek")) {
+      gdouble seconds = 0.0;
+      gst_structure_get_double(structure, "seconds", &seconds);
+      if (seconds < 0.0)
+        seconds = 0.0;
+      seek_absolute(app, seconds);
+    } else if (!strcmp(name, "dexp-volume")) {
+      gdouble volume = 0.0;
+      gst_structure_get_double(structure, "seconds", &volume);
+      if (volume < 0.0)
+        volume = 0.0;
+      if (volume > 1.0)
+        volume = 1.0;
+      app->volume = volume;
+      app->muted = volume <= 0.0;
+      apply_volume(app);
+      show_bar(app);
+    } else if (!strcmp(name, "dexp-stop")) {
+      quit_main(app);
+    }
+    break;
+  }
+  default:
+    break;
+  }
+  return TRUE;
+}
+
+static gboolean print_status(gpointer data) {
+  App *app = data;
+  if (app->ended)
+    return G_SOURCE_REMOVE;
+  if (app->layout_dirty) {
+    app->layout_dirty = FALSE;
+    apply_layout(app);
+  }
+  if (app->pipeline) {
+    gint64 duration = 0;
+    if (gst_element_query_duration(app->pipeline, GST_FORMAT_TIME, &duration) &&
+        duration > 0) {
+      /* Milliseconds everywhere: player_position(), the seek clamp and
+       * the control bar compare against app->duration in ms; storing the
+       * raw nanoseconds made every clamp and slider ratio wrong. */
+      gint64 ms = duration / GST_MSECOND;
+      if (ms != app->duration) {
+        app->duration = ms;
+      printf("DURATION %" G_GINT64_FORMAT "\n", ms);
+      }
+    }
+    gint64 position = player_position(app);
+    if (position >= 0)
+      printf("POSITION %" G_GINT64_FORMAT "\n", position);
+    fflush(stdout);
+  }
+  return G_SOURCE_CONTINUE;
+}
+
+static void post_command(App *app, const gchar *name, gdouble seconds) {
+  GstStructure *structure = gst_structure_new_empty(name);
+  if (seconds >= 0.0)
+    gst_structure_set(structure, "seconds", G_TYPE_DOUBLE, seconds, NULL);
+  gst_element_post_message(
+      app->pipeline,
+      gst_message_new_application(GST_OBJECT(app->pipeline), structure));
+}
+
+static gpointer read_commands(gpointer data) {
+  App *app = data;
+  char line[256];
+  while (fgets(line, sizeof line, stdin)) {
+    char *text = line;
+    while (*text == ' ' || *text == '\t')
+      text++;
+    size_t len = strlen(text);
+    while (len > 0 && (text[len - 1] == '\n' || text[len - 1] == '\r' ||
+                       text[len - 1] == ' '))
+      text[--len] = '\0';
+    if (!strcmp(text, "pause")) {
+      post_command(app, "dexp-pause", -1.0);
+    } else if (!strcmp(text, "resume")) {
+      post_command(app, "dexp-resume", -1.0);
+    } else if (!strncmp(text, "seek ", 5)) {
+      post_command(app, "dexp-seek", atof(text + 5));
+    } else if (!strncmp(text, "volume ", 7)) {
+      post_command(app, "dexp-volume", atof(text + 7));
+    } else if (!strcmp(text, "stop")) {
+      post_command(app, "dexp-stop", -1.0);
+    } else if (!strcmp(text, "quit")) {
+      quit_main(app);
+    }
+  }
+  return NULL;
+}
+
+/* ----------------------------------------------------------------- card -- */
+
+static gboolean notice_finished(gpointer data) {
+  App *app = data;
+  if (app->window)
+    DestroyWindow(app->window);
+  return G_SOURCE_REMOVE;
+}
+
+static int run_notice(const char *code) {
+  (void)code;
+  App app;
+  memset(&app, 0, sizeof app);
+  g_app = &app;
+  app.notice = TRUE;
+  app.window = create_window(&app, L" ");
+  if (!app.window) {
+    fprintf(stderr, "cannot create the notice window\n");
+    return 3;
+  }
+  InvalidateRect(app.window, NULL, TRUE);
+  app.loop = g_main_loop_new(NULL, FALSE);
+  g_timeout_add(10, pump_messages, &app);
+  /* The receiver shows the sender's own error as well; the card is a hint,
+   * not a playback state, so it dismisses itself. */
+  g_timeout_add_seconds(12, notice_finished, &app);
+  printf("READY\n");
+  fflush(stdout);
+  g_main_loop_run(app.loop);
+  g_main_loop_unref(app.loop);
+  if (app.title_font)
+    DeleteObject(app.title_font);
+  if (app.body_font)
+    DeleteObject(app.body_font);
+  if (app.hint_font)
+    DeleteObject(app.hint_font);
+  if (app.bar_font)
+    DeleteObject(app.bar_font);
+  return 0;
+}
+
+/* ----------------------------------------------------------------- main -- */
+
+int main(int argc, char **argv) {
+  g_t0 = g_get_monotonic_time();
+  setvbuf(stdout, NULL, _IOLBF, 0);
+  SetProcessDPIAware();
+  /* The receiver gives the player its own console; it must not be visible. */
+  HWND console = GetConsoleWindow();
+  if (console)
+    ShowWindow(console, SW_HIDE);
+
+  const char *uri = NULL;
+  const char *notice = NULL;
+  const char *audio_device = NULL;
+  gboolean check = FALSE;
+  gboolean wait = FALSE;
+  gdouble start = 0.0;
+  for (int i = 1; i < argc; i++) {
+    if (!strncmp(argv[i], "--start=", 8)) {
+      start = atof(argv[i] + 8);
+    } else if (!strncmp(argv[i], "--notice=", 9)) {
+      notice = argv[i] + 9;
+    } else if (!strncmp(argv[i], "--audio-device=", 15)) {
+      audio_device = argv[i] + 15;
+    } else if (!strcmp(argv[i], "--check")) {
+      check = TRUE;
+    } else if (!strcmp(argv[i], "--wait")) {
+      wait = TRUE;
+    } else if (!uri) {
+      uri = argv[i];
+    }
+  }
+  if (notice)
+    return run_notice(notice);
+  if (!uri) {
+    fprintf(stderr,
+            "usage: %s <url> [--start=<seconds>] [--audio-device=<id>] "
+            "[--check] [--wait]\n",
+            argv[0]);
+    return 2;
+  }
+
+  App app;
+  memset(&app, 0, sizeof app);
+  g_app = &app;
+  app.start = start;
+  app.check = check;
+  app.wait = wait;
+  app.layout_dirty = TRUE;
+  app.volume = 1.0;
+
+  /* The window needs no GStreamer work, so it goes up before the plugin
+   * registry is loaded: the TV reacts the moment the phone sends the cast. */
+  if (!check) {
+    app.window = create_window(&app, L" ");
+    if (!app.window) {
+      fprintf(stderr, "cannot create the video window\n");
+      return 3;
+    }
+    mark("handle");
+  }
+
+  gst_init(&argc, &argv);
+  mark("gst-init");
+
+  app.pipeline = gst_element_factory_make("playbin3", "dexp");
+  if (!app.pipeline)
+    app.pipeline = gst_element_factory_make("playbin", "dexp");
+  if (!app.pipeline) {
+    fprintf(stderr, "no playbin3/playbin element\n");
+    return 3;
+  }
+  g_object_set(app.pipeline, "uri", uri, NULL);
+
+  if (check) {
+    GstElement *video = gst_element_factory_make("fakesink", "check-video");
+    GstElement *audio = gst_element_factory_make("fakesink", "check-audio");
+    if (video)
+      g_object_set(video, "sync", TRUE, NULL);
+    if (audio)
+      g_object_set(audio, "sync", TRUE, NULL);
+    if (video)
+      g_object_set(app.pipeline, "video-sink", video, NULL);
+    if (audio)
+      g_object_set(app.pipeline, "audio-sink", audio, NULL);
+  } else {
+    app.video_sink = make_video_sink(&app);
+    if (!app.video_sink) {
+      fprintf(stderr, "no usable video sink\n");
+      return 3;
+    }
+    g_object_set(app.pipeline, "video-sink", app.video_sink, NULL);
+    GstElement *audio = make_audio_sink(audio_device);
+    if (audio)
+      g_object_set(app.pipeline, "audio-sink", audio, NULL);
+  }
+
+  GstBus *bus = gst_element_get_bus(app.pipeline);
+  gst_bus_add_watch(bus, bus_message, &app);
+  gst_object_unref(bus);
+  app.loop = g_main_loop_new(NULL, FALSE);
+  g_timeout_add(10, pump_messages, &app);
+
+  /* Preroll runs on the main loop: blocking here would starve the window
+   * messages the Direct3D sink needs, so the window stayed black and frozen
+   * until the timeout. The seek and PLAYING happen on ASYNC_DONE, once the
+   * HLS demuxer knows the playlist. */
+  gst_element_set_state(app.pipeline, GST_STATE_PAUSED);
+  mark("paused");
+
+  printf("READY\n");
+  fflush(stdout);
+
+  g_timeout_add(200, print_status, &app);
+  g_timeout_add(200, bar_tick, &app);
+  g_timeout_add(120, pointer_tick, &app);
+  g_thread_new("control", read_commands, &app);
+
+  g_main_loop_run(app.loop);
+
+  gst_element_set_state(app.pipeline, GST_STATE_NULL);
+  gst_object_unref(app.pipeline);
+  g_main_loop_unref(app.loop);
+  if (app.window)
+    DestroyWindow(app.window);
+  if (app.title_font)
+    DeleteObject(app.title_font);
+  if (app.body_font)
+    DeleteObject(app.body_font);
+  if (app.hint_font)
+    DeleteObject(app.hint_font);
+  if (app.bar_font)
+    DeleteObject(app.bar_font);
+  return 0;
+}

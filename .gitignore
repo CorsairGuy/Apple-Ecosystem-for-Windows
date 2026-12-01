@@ -1,3 +1,4 @@
 /target/
+airplay/bin/
 *.pdb
 *.log
