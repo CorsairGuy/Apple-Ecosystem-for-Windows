@@ -218,12 +218,86 @@ enum SurfaceKind {
     Still,
 }
 
+/// Frame holding. The pipeline cannot re-time itself: an instant-rate seek
+/// stops it from presenting frames, which looked like a hang and made the clip
+/// jump to a later keyframe. A slower pace is produced instead by pausing the
+/// pipeline for part of every window. While it is paused the sink keeps the
+/// last frame on screen, and playback continues from that same frame, so the
+/// picture never jumps and the speed cannot follow the refresh rate.
+struct Throttle {
+    rate: f64,
+    active: bool,
+    paused: bool,
+    cycle_start: Instant,
+}
+
+const THROTTLE_WINDOW_MS: f64 = 120.0;
+const THROTTLE_MIN_PLAY_MS: f64 = 12.0;
+
+impl Throttle {
+    fn new() -> Throttle {
+        Throttle {
+            rate: 1.0,
+            active: true,
+            paused: false,
+            cycle_start: Instant::now(),
+        }
+    }
+
+    fn set_rate(&mut self, rate: f64) {
+        self.rate = rate.clamp(0.0, 1.0);
+    }
+
+    /// The engine wants the clip playing (a resume or a fresh open).
+    fn play(&mut self) {
+        self.rate = 1.0;
+        self.active = true;
+        self.paused = false;
+        self.cycle_start = Instant::now();
+    }
+
+    /// The engine wants the clip frozen: hold this frame for good.
+    fn hold(&mut self) {
+        self.rate = 0.0;
+        self.active = false;
+        self.paused = true;
+    }
+
+    /// `Some(true)` to play, `Some(false)` to pause, `None` when nothing
+    /// changes. The duty cycle is `rate` of every window spent playing.
+    fn step(&mut self, now: Instant) -> Option<bool> {
+        let want_play = if !self.active {
+            false
+        } else if self.rate >= 0.98 {
+            true
+        } else {
+            let play_ms = self.rate * THROTTLE_WINDOW_MS;
+            if play_ms < THROTTLE_MIN_PLAY_MS {
+                false
+            } else {
+                let mut elapsed = now.saturating_duration_since(self.cycle_start);
+                if elapsed.as_secs_f64() * 1000.0 >= THROTTLE_WINDOW_MS {
+                    self.cycle_start = now;
+                    elapsed = Duration::from_millis(0);
+                }
+                elapsed.as_secs_f64() * 1000.0 < play_ms
+            }
+        };
+        if self.paused == !want_play {
+            return None;
+        }
+        self.paused = !want_play;
+        Some(want_play)
+    }
+}
+
 struct Surface {
     hwnd: HWND,
     rect: MonitorRect,
     video: Option<Video>,
     still: Option<Still>,
     kind: SurfaceKind,
+    throttle: Throttle,
     item: PathBuf,
     position_ms: f64,
     play: bool,
@@ -247,6 +321,7 @@ impl Surface {
             video,
             still: None,
             kind: SurfaceKind::Video,
+            throttle: Throttle::new(),
             item: PathBuf::new(),
             position_ms: 0.0,
             play: false,
@@ -299,6 +374,11 @@ impl Surface {
         self.play = play;
         self.looping = looping;
         self.alpha = [1.0, 0.0];
+        if play {
+            self.throttle.play();
+        } else {
+            self.throttle.hold();
+        }
         Ok(())
     }
 
@@ -487,6 +567,23 @@ impl Host {
         }
     }
 
+    /// Applies the frame-holding duty cycle of every surface.
+    fn throttle_tick(&mut self) {
+        let now = Instant::now();
+        for surface in &mut self.surfaces {
+            let Some(play) = surface.throttle.step(now) else {
+                continue;
+            };
+            if let Some(video) = &mut surface.video {
+                if play {
+                    video.play();
+                } else {
+                    video.pause();
+                }
+            }
+        }
+    }
+
     fn place_all(&mut self) {
         for surface in &mut self.surfaces {
             surface.place(self.saver, self.worker, self.visible);
@@ -594,6 +691,7 @@ impl Host {
                         if let Some(video) = &mut surface.video {
                             video.play();
                         }
+                        surface.throttle.play();
                         surface.play = true;
                     }
                 }
@@ -602,14 +700,13 @@ impl Host {
                         if let Some(video) = &mut surface.video {
                             video.pause();
                         }
+                        surface.throttle.hold();
                         surface.play = false;
                     }
                 }
                 Command::Rate(rate) => {
                     for surface in &mut self.surfaces {
-                        if let Some(video) = &mut surface.video {
-                            video.set_rate(rate);
-                        }
+                        surface.throttle.set_rate(rate);
                     }
                 }
                 Command::Loop(looping) => {
@@ -1067,6 +1164,8 @@ fn run(
             let commands = engine.handle(event);
             host.apply(commands, &mut log_file);
         }
+
+        host.throttle_tick();
 
         let dt = last.elapsed().as_secs_f64() * 1000.0;
         last = Instant::now();
