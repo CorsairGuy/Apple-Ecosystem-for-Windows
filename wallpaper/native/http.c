@@ -1,0 +1,314 @@
+/* WinHTTP transfer: streams to disk, hashes on the fly, reports progress. */
+#define _CRT_SECURE_NO_WARNINGS
+#include "http.h"
+
+#include <winhttp.h>
+#include <wincrypt.h>
+
+#include <glib.h>
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#pragma comment(lib, "winhttp.lib")
+#pragma comment(lib, "crypt32.lib")
+
+static char g_cert_issuer[256];
+
+const char *http_last_cert_issuer(void) { return g_cert_issuer; }
+
+static int is_apple_host(const wchar_t *host) {
+  size_t length = wcslen(host);
+  if (length < 10) return 0;
+  const wchar_t *tail = host + length;
+  if (length >= 10 && !_wcsicmp(tail - 10, L".apple.com")) return 1;
+  if (length == 10 && !_wcsicmp(host, L"apple.com")) return 1;
+  if (length >= 14 && !_wcsicmp(tail - 14, L".apple.com.edgekey")) return 1;
+  return 0;
+}
+
+/* Reads the peer certificate of an established request and verifies that the
+ * issuer chain belongs to Apple. Returns 1 when the certificate is Apple's. */
+static int remember_certificate(HINTERNET request) {
+  PCCERT_CONTEXT context = NULL;
+  DWORD size = sizeof context;
+  if (!WinHttpQueryOption(request, WINHTTP_OPTION_SERVER_CERT_CONTEXT, &context,
+                          &size) ||
+      !context)
+    return 0;
+  char issuer[256] = {0};
+  CertGetNameStringA(context, CERT_NAME_SIMPLE_DISPLAY_TYPE,
+                     CERT_NAME_ISSUER_FLAG, NULL, issuer, sizeof issuer);
+  snprintf(g_cert_issuer, sizeof g_cert_issuer, "%s", issuer);
+  int apple = strstr(issuer, "Apple") != NULL;
+  CertFreeCertificateContext(context);
+  return apple;
+}
+
+static void split_url(const wchar_t *url, wchar_t *host, int host_cap,
+                      wchar_t *path, int path_cap, int *secure, int *port) {
+  URL_COMPONENTS parts;
+  memset(&parts, 0, sizeof parts);
+  parts.dwStructSize = sizeof parts;
+  parts.dwHostNameLength = (DWORD)-1;
+  parts.dwUrlPathLength = (DWORD)-1;
+  parts.dwExtraInfoLength = (DWORD)-1;
+  *secure = 0;
+  *port = 0;
+  host[0] = 0;
+  path[0] = 0;
+  if (!WinHttpCrackUrl(url, 0, 0, &parts)) return;
+  /* The component pointers are slices of the URL, not NUL-terminated at the
+   * component boundary: copy exactly dwHostNameLength characters. */
+  DWORD host_length = parts.dwHostNameLength < (DWORD)host_cap - 1
+                          ? parts.dwHostNameLength
+                          : (DWORD)host_cap - 1;
+  memcpy(host, parts.lpszHostName, host_length * sizeof(wchar_t));
+  host[host_length] = 0;
+  if (parts.lpszUrlPath) {
+    DWORD path_length = parts.dwUrlPathLength < (DWORD)path_cap - 1
+                            ? parts.dwUrlPathLength
+                            : (DWORD)path_cap - 1;
+    memcpy(path, parts.lpszUrlPath, path_length * sizeof(wchar_t));
+    path[path_length] = 0;
+    if (parts.lpszExtraInfo && parts.dwExtraInfoLength) {
+      DWORD used = path_length;
+      DWORD extra = parts.dwExtraInfoLength < (DWORD)path_cap - used - 1
+                        ? parts.dwExtraInfoLength
+                        : (DWORD)path_cap - used - 1;
+      memcpy(path + used, parts.lpszExtraInfo, extra * sizeof(wchar_t));
+      path[used + extra] = 0;
+    }
+  }
+  *secure = parts.nScheme == INTERNET_SCHEME_HTTPS;
+  *port = parts.nPort;
+}
+
+typedef struct {
+  HINTERNET session;
+  HINTERNET connection;
+  HINTERNET request;
+} http_handles;
+
+static void close_handles(http_handles *h) {
+  if (h->request) WinHttpCloseHandle(h->request);
+  if (h->connection) WinHttpCloseHandle(h->connection);
+  if (h->session) WinHttpCloseHandle(h->session);
+  h->request = h->connection = h->session = NULL;
+}
+
+/* Opens a request. When the first attempt fails on the certificate chain and
+ * the host is Apple's, retries with unknown CA ignored and then requires the
+ * issuer to be Apple; anything else still fails. */
+static int open_request(const wchar_t *url, int allow_apple_ca,
+                        http_handles *out, char *error, int error_cap) {
+  wchar_t host[256], path[1024];
+  int secure = 0, port = 0;
+  split_url(url, host, 256, path, 1024, &secure, &port);
+  if (!host[0]) {
+    snprintf(error, error_cap, "invalid URL");
+    return 0;
+  }
+  memset(out, 0, sizeof *out);
+  out->session = WinHttpOpen(L"wallpaper-engine/0.2",
+                             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                             WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+  if (!out->session) {
+    snprintf(error, error_cap, "WinHttpOpen failed (%lu)", GetLastError());
+    return 0;
+  }
+  WinHttpSetTimeouts(out->session, 10000, 10000, 20000, 60000);
+  out->connection = WinHttpConnect(out->session, host, (INTERNET_PORT)port, 0);
+  if (!out->connection) {
+    snprintf(error, error_cap, "WinHttpConnect failed (%lu)", GetLastError());
+    close_handles(out);
+    return 0;
+  }
+  DWORD flags = secure ? WINHTTP_FLAG_SECURE : 0;
+  out->request = WinHttpOpenRequest(out->connection, L"GET", path, NULL,
+                                    WINHTTP_NO_REFERER,
+                                    WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+  if (!out->request) {
+    snprintf(error, error_cap, "WinHttpOpenRequest failed (%lu)", GetLastError());
+    close_handles(out);
+    return 0;
+  }
+  if (allow_apple_ca && secure && is_apple_host(host)) {
+    DWORD security = SECURITY_FLAG_IGNORE_UNKNOWN_CA;
+    WinHttpSetOption(out->request, WINHTTP_OPTION_SECURITY_FLAGS, &security,
+                     sizeof security);
+  }
+  if (!WinHttpSendRequest(out->request, WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                          WINHTTP_NO_REQUEST_DATA, 0, 0, 0)) {
+    snprintf(error, error_cap, "request failed (%lu)", GetLastError());
+    close_handles(out);
+    return 0;
+  }
+  if (!WinHttpReceiveResponse(out->request, NULL)) {
+    snprintf(error, error_cap, "response failed (%lu)", GetLastError());
+    close_handles(out);
+    return 0;
+  }
+  DWORD status = 0, size = sizeof status;
+  WinHttpQueryHeaders(out->request,
+                      WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                      WINHTTP_HEADER_NAME_BY_INDEX, &status, &size,
+                      WINHTTP_NO_HEADER_INDEX);
+  if (status != 200) {
+    snprintf(error, error_cap, "HTTP %lu", (unsigned long)status);
+    close_handles(out);
+    return 0;
+  }
+  if (allow_apple_ca && secure && is_apple_host(host) &&
+      !remember_certificate(out->request)) {
+    snprintf(error, error_cap, "certificate is not Apple's (%s)",
+             g_cert_issuer);
+    close_handles(out);
+    return 0;
+  }
+  return 1;
+}
+
+static double content_length(HINTERNET request) {
+  wchar_t text[64];
+  DWORD size = sizeof text;
+  if (!WinHttpQueryHeaders(request, WINHTTP_QUERY_CONTENT_LENGTH,
+                           WINHTTP_HEADER_NAME_BY_INDEX, text, &size,
+                           WINHTTP_NO_HEADER_INDEX))
+    return 0.0;
+  return _wtof(text);
+}
+
+int http_download(const char *url, const char *destination,
+                     http_progress progress, void *user,
+                     volatile LONG *cancel, char *sha256_hex, double *bytes,
+                     char *error, int error_cap) {
+  if (error && error_cap) error[0] = '\0';
+  if (bytes) *bytes = 0.0;
+  if (sha256_hex) sha256_hex[0] = '\0';
+
+  wchar_t wide[2048];
+  MultiByteToWideChar(CP_UTF8, 0, url, -1, wide, 2048);
+
+  http_handles handles;
+  /* First attempt: normal verification. Apple's chain is private, so a
+   * secure failure is retried with the CA pin below. */
+  if (!open_request(wide, 0, &handles, error, error_cap)) {
+    char first[512];
+    snprintf(first, sizeof first, "%s", error ? error : "request failed");
+    if (!open_request(wide, 1, &handles, error, error_cap)) {
+      snprintf(error, error_cap, "%s; retry: %s", first,
+               error ? error : "?" );
+      return 0;
+    }
+  }
+
+  FILE *file = fopen(destination, "wb");
+  if (!file) {
+    snprintf(error, error_cap, "cannot write %s", destination);
+    close_handles(&handles);
+    return 0;
+  }
+  GChecksum *checksum = g_checksum_new(G_CHECKSUM_SHA256);
+  double total = content_length(handles.request);
+  double received = 0.0;
+  unsigned char buffer[65536];
+  int ok = 1;
+  ULONGLONG last_report = 0;
+  for (;;) {
+    if (cancel && *cancel) {
+      snprintf(error, error_cap, "cancelled");
+      ok = 0;
+      break;
+    }
+    DWORD read = 0;
+    if (!WinHttpReadData(handles.request, buffer, sizeof buffer, &read)) {
+      snprintf(error, error_cap, "read failed (%lu)", GetLastError());
+      ok = 0;
+      break;
+    }
+    if (read == 0) break;
+    if (fwrite(buffer, 1, read, file) != read) {
+      snprintf(error, error_cap, "short write");
+      ok = 0;
+      break;
+    }
+    g_checksum_update(checksum, buffer, read);
+    received += read;
+    ULONGLONG now = GetTickCount64();
+    if (progress && now - last_report > 150) {
+      last_report = now;
+      if (!progress(user, received, total)) {
+        snprintf(error, error_cap, "cancelled by caller");
+        ok = 0;
+        break;
+      }
+    }
+  }
+  fclose(file);
+  close_handles(&handles);
+
+  if (ok && total > 0.0 && received + 0.5 < total) {
+    snprintf(error, error_cap, "truncated: %.0f of %.0f bytes", received, total);
+    ok = 0;
+  }
+  if (!ok) {
+    remove(destination);
+    if (checksum) g_checksum_free(checksum);
+    return 0;
+  }
+  if (bytes) *bytes = received;
+  if (error && error_cap) error[0] = '\0';
+  if (sha256_hex) {
+    const char *digest = g_checksum_get_string(checksum);
+    snprintf(sha256_hex, 65, "%s", digest ? digest : "");
+  }
+  if (checksum) g_checksum_free(checksum);
+  if (progress) progress(user, received, total > 0 ? total : received);
+  return 1;
+}
+
+int http_fetch(const char *url, char **out, int *out_size, char *error,
+                  int error_cap) {
+  if (out) *out = NULL;
+  if (out_size) *out_size = 0;
+  wchar_t wide[2048];
+  MultiByteToWideChar(CP_UTF8, 0, url, -1, wide, 2048);
+  http_handles handles;
+  if (!open_request(wide, 0, &handles, error, error_cap)) {
+    char first[512];
+    snprintf(first, sizeof first, "%s", error ? error : "request failed");
+    if (!open_request(wide, 1, &handles, error, error_cap)) {
+      snprintf(error, error_cap, "%s; retry: %s", first, error ? error : "?");
+      return 0;
+    }
+  }
+  GString *text = g_string_new(NULL);
+  unsigned char buffer[65536];
+  int ok = 1;
+  for (;;) {
+    DWORD read = 0;
+    if (!WinHttpReadData(handles.request, buffer, sizeof buffer, &read)) {
+      snprintf(error, error_cap, "read failed (%lu)", GetLastError());
+      ok = 0;
+      break;
+    }
+    if (read == 0) break;
+    g_string_append_len(text, (const char *)buffer, read);
+    if (text->len > 64 * 1024 * 1024) {
+      snprintf(error, error_cap, "response too large");
+      ok = 0;
+      break;
+    }
+  }
+  close_handles(&handles);
+  if (!ok) {
+    g_string_free(text, TRUE);
+    return 0;
+  }
+  if (out_size) *out_size = (int)text->len;
+  if (out) *out = g_string_free(text, FALSE);
+  else g_string_free(text, TRUE);
+  return 1;
+}

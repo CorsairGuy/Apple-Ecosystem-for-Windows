@@ -1,0 +1,233 @@
+//! The user-visible configuration.
+//!
+//! The field set is deliberately provisional: it covers what the host needs
+//! to run today. It is not the final settings design.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use wallpaper_core::engine::EngineConfig;
+use wallpaper_core::session::Mode;
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub item: String,
+    pub saver_item: String,
+    pub mode: String,
+    pub idle_seconds: f64,
+    pub catalog: String,
+    pub day_manifest: String,
+    pub state_dir: PathBuf,
+    pub cache_dir: PathBuf,
+    pub cache_limit_mb: f64,
+    pub prefetch: usize,
+    pub primary_only: bool,
+    pub offline: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            item: String::new(),
+            saver_item: String::new(),
+            mode: "live".to_string(),
+            idle_seconds: 300.0,
+            catalog: String::new(),
+            day_manifest: String::new(),
+            state_dir: default_dir(),
+            cache_dir: default_dir().join("cache"),
+            cache_limit_mb: 4096.0,
+            prefetch: 2,
+            primary_only: false,
+            offline: false,
+        }
+    }
+}
+
+pub fn default_dir() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("AppleEcosystem")
+        .join("wallpaper")
+}
+
+pub fn default_path() -> PathBuf {
+    std::env::var_os("APPLE_ECOSYSTEM_CONFIG")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| default_dir().join("wallpaper.ini"))
+}
+
+impl Config {
+    pub fn load(path: &Path) -> Config {
+        let mut config = Config::default();
+        let Ok(text) = fs::read_to_string(path) else {
+            return config;
+        };
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let key = key.trim().to_lowercase();
+            let value = value.trim();
+            match key.as_str() {
+                "item" => config.item = value.to_string(),
+                "saver_item" => config.saver_item = value.to_string(),
+                "mode" => config.mode = value.to_lowercase(),
+                "idle_seconds" => {
+                    config.idle_seconds = value.parse().unwrap_or(config.idle_seconds)
+                }
+                "catalog" => config.catalog = value.to_string(),
+                "day_manifest" => config.day_manifest = value.to_string(),
+                "state_dir" if !value.is_empty() => config.state_dir = PathBuf::from(value),
+                "cache_dir" if !value.is_empty() => config.cache_dir = PathBuf::from(value),
+                "cache_limit_mb" => {
+                    config.cache_limit_mb = value.parse().unwrap_or(config.cache_limit_mb)
+                }
+                "prefetch" => config.prefetch = value.parse().unwrap_or(config.prefetch),
+                "primary_only" => config.primary_only = truthy(value),
+                "offline" => config.offline = truthy(value),
+                _ => {}
+            }
+        }
+        if config.cache_dir.as_os_str().is_empty() {
+            config.cache_dir = config.state_dir.join("cache");
+        }
+        config
+    }
+
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let text = format!(
+            "# Apple Ecosystem wallpaper\n\
+             item={}\n\
+             saver_item={}\n\
+             mode={}\n\
+             idle_seconds={}\n\
+             catalog={}\n\
+             day_manifest={}\n\
+             state_dir={}\n\
+             cache_dir={}\n\
+             cache_limit_mb={}\n\
+             prefetch={}\n\
+             primary_only={}\n\
+             offline={}\n",
+            self.item,
+            self.saver_item,
+            self.mode,
+            self.idle_seconds,
+            self.catalog,
+            self.day_manifest,
+            self.state_dir.display(),
+            self.cache_dir.display(),
+            self.cache_limit_mb,
+            self.prefetch,
+            self.primary_only as i32,
+            self.offline as i32,
+        );
+        fs::write(path, text)
+    }
+
+    pub fn engine(&self) -> EngineConfig {
+        EngineConfig {
+            item: self.item.clone(),
+            saver_item: self.saver_item.clone(),
+            mode: match self.mode.as_str() {
+                "static" => Mode::Static,
+                "saver" => Mode::Saver,
+                _ => Mode::Live,
+            },
+            idle_seconds: self.idle_seconds,
+            primary_only: self.primary_only,
+            state_dir: self.state_dir.clone(),
+            catalog: self.catalog.clone(),
+            cache_dir: self.cache_dir.clone(),
+            cache_limit_mb: self.cache_limit_mb,
+            prefetch: self.prefetch,
+            offline: self.offline,
+            day_manifest: if self.day_manifest.is_empty() {
+                PathBuf::new()
+            } else {
+                PathBuf::from(&self.day_manifest)
+            },
+            ..EngineConfig::default()
+        }
+    }
+}
+
+fn truthy(value: &str) -> bool {
+    matches!(value.to_lowercase().as_str(), "1" | "true" | "yes" | "on")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_path() -> PathBuf {
+        std::env::temp_dir().join(format!("wallpaper-config-{}", std::process::id()))
+    }
+
+    #[test]
+    fn defaults_are_usable() {
+        let config = Config::default();
+        assert_eq!(config.mode, "live");
+        assert!(config.idle_seconds > 0.0);
+        assert!(!config.state_dir.as_os_str().is_empty());
+        assert_eq!(config.engine().mode, Mode::Live);
+    }
+
+    #[test]
+    fn roundtrip_keeps_fields() {
+        let directory = temp_path();
+        let _ = fs::remove_dir_all(&directory);
+        let path = directory.join("wallpaper.ini");
+        let mut config = Config::default();
+        config.item = r"C:\media\aerial.mp4".to_string();
+        config.saver_item = r"C:\media\saver.mp4".to_string();
+        config.mode = "static".to_string();
+        config.idle_seconds = 42.5;
+        config.catalog = "https://example.invalid/videos.json".to_string();
+        config.day_manifest = r"C:\media\day.json".to_string();
+        config.cache_limit_mb = 128.0;
+        config.prefetch = 3;
+        config.primary_only = true;
+        config.offline = true;
+
+        config.save(&path).expect("save");
+        let loaded = Config::load(&path);
+        assert_eq!(loaded.item, config.item);
+        assert_eq!(loaded.saver_item, config.saver_item);
+        assert_eq!(loaded.mode, "static");
+        assert_eq!(loaded.idle_seconds, 42.5);
+        assert_eq!(loaded.catalog, config.catalog);
+        assert_eq!(loaded.day_manifest, config.day_manifest);
+        assert_eq!(loaded.cache_limit_mb, 128.0);
+        assert_eq!(loaded.prefetch, 3);
+        assert!(loaded.primary_only);
+        assert!(loaded.offline);
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn missing_file_falls_back_to_defaults() {
+        let config = Config::load(Path::new(r"C:\this\path\does\not\exist.ini"));
+        assert_eq!(config.mode, "live");
+        assert_eq!(config.prefetch, 2);
+    }
+
+    #[test]
+    fn engine_maps_mode_and_empty_day() {
+        let mut config = Config::default();
+        config.mode = "saver".to_string();
+        assert_eq!(config.engine().mode, Mode::Saver);
+        assert!(config.engine().day_manifest.as_os_str().is_empty());
+        config.mode = "unknown".to_string();
+        assert_eq!(config.engine().mode, Mode::Live);
+    }
+}

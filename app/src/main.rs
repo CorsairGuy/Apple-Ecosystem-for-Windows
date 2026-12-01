@@ -1,0 +1,380 @@
+//! Tray shell for the wallpaper engine.
+//!
+//! The host runs in its own thread; this process only owns the tray icon, the
+//! small settings window and the lifetime of the host.
+
+mod config;
+mod settings;
+
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+
+use wallpaper::HostHandle;
+use wallpaper_core::control::ControlCommand;
+use wallpaper_core::session::Mode;
+
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Shell::{
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+    NOTIFYICONDATAW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    DispatchMessageW, GetCursorPos, GetMessageW, LoadIconW, PostMessageW, PostQuitMessage,
+    RegisterClassW, SetForegroundWindow, SetTimer, TrackPopupMenu, TranslateMessage, HMENU,
+    IDI_APPLICATION, MF_STRING, MSG, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON, WNDCLASSW,
+};
+
+use config::Config;
+
+pub struct App {
+    pub config: Config,
+    pub config_path: PathBuf,
+    pub host: Option<HostHandle>,
+    pub settings: HWND,
+    pub tray: HWND,
+    pub status: String,
+}
+
+static APP: OnceLock<Mutex<App>> = OnceLock::new();
+
+pub fn app() -> &'static Mutex<App> {
+    APP.get().expect("application state is initialized first")
+}
+
+const TRAY_CLASS: &str = "WallpaperTray";
+const WM_TRAY: u32 = 0x8001;
+const WM_COMMAND: u32 = 0x0111;
+const WM_DESTROY: u32 = 0x0002;
+const WM_CLOSE: u32 = 0x0010;
+const WM_TIMER: u32 = 0x0113;
+const WM_RBUTTONUP: usize = 0x0205;
+const WM_LBUTTONUP: usize = 0x0202;
+const WM_LBUTTONDBLCLK: usize = 0x0203;
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn main() {
+    let config_path = config::default_path();
+    let config = Config::load(&config_path);
+    let _ = APP.set(Mutex::new(App {
+        config,
+        config_path: config_path.clone(),
+        host: None,
+        settings: HWND(0),
+        tray: HWND(0),
+        status: String::new(),
+    }));
+
+    let module = unsafe { GetModuleHandleW(PCWSTR::null()) }.expect("module handle");
+    let instance = HINSTANCE(module.0);
+
+    let class_name = wide(TRAY_CLASS);
+    let window_class = WNDCLASSW {
+        lpfnWndProc: Some(tray_proc),
+        hInstance: instance,
+        lpszClassName: PCWSTR(class_name.as_ptr()),
+        ..Default::default()
+    };
+    if unsafe { RegisterClassW(&window_class) } == 0 {
+        eprintln!("cannot register the tray window class");
+        return;
+    }
+
+    let title = wide("Apple Ecosystem");
+    let tray = unsafe {
+        CreateWindowExW(
+            Default::default(),
+            PCWSTR(class_name.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            Default::default(),
+            0,
+            0,
+            0,
+            0,
+            HWND(0),
+            HMENU(0),
+            instance,
+            None,
+        )
+    };
+    if tray.0 == 0 {
+        eprintln!("cannot create the tray window");
+        return;
+    }
+    {
+        let mut state = app().lock().expect("app lock");
+        state.tray = tray;
+    }
+    add_icon(tray);
+    unsafe {
+        let _ = SetTimer(tray, 1, 1000, None);
+    }
+    restart_host();
+    update_tooltip();
+
+    if !config_path.exists() {
+        settings::show();
+    }
+
+    let mut message = MSG::default();
+    while unsafe { GetMessageW(&mut message, HWND(0), 0, 0) }.as_bool() {
+        unsafe {
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+
+    remove_icon(tray);
+    if let Some(mut host) = app().lock().expect("app lock").host.take() {
+        host.stop();
+    }
+}
+
+pub(crate) fn restart_host() {
+    let mut state = app().lock().expect("app lock");
+    if let Some(mut host) = state.host.take() {
+        host.stop();
+    }
+    let options = wallpaper::HostOptions {
+        config: state.config.engine(),
+        log_path: Some(state.config.state_dir.join("host.log")),
+    };
+    state.host = Some(HostHandle::spawn(options));
+}
+
+fn toggle_pause() {
+    let state = app().lock().expect("app lock");
+    if let Some(host) = &state.host {
+        host.control(ControlCommand::Toggle);
+    }
+}
+
+fn enter_saver() {
+    let state = app().lock().expect("app lock");
+    if let Some(host) = &state.host {
+        host.control(ControlCommand::Enter);
+    }
+}
+
+fn quit() {
+    remove_icon(app().lock().expect("app lock").tray);
+    if let Some(mut host) = app().lock().expect("app lock").host.take() {
+        host.stop();
+    }
+    let tray = app().lock().expect("app lock").tray;
+    unsafe {
+        let _ = DestroyWindow(tray);
+    }
+}
+
+fn set_status(text: String) {
+    let mut state = app().lock().expect("app lock");
+    state.status = text;
+    if state.settings.0 != 0 {
+        let settings = state.settings;
+        drop(state);
+        settings::refresh_status(settings);
+    }
+}
+
+fn status_line(host: &HostHandle) -> String {
+    if let Some(error) = host.error() {
+        return format!("Ошибка ядра: {error}");
+    }
+    match host.status() {
+        None => "Запуск ядра…".to_string(),
+        Some(status) => {
+            let phase = if status.saver_active {
+                "заставка"
+            } else if status.playing {
+                "живые обои"
+            } else {
+                "пауза"
+            };
+            let mode = match status.mode {
+                Mode::Static => "кадр",
+                Mode::Live => "видео",
+                Mode::Saver => "заставка",
+            };
+            let mut line = format!(
+                "{phase} · {mode} · {:.1} c · мониторов {}",
+                status.position_ms / 1000.0,
+                status.monitors
+            );
+            if !status.current_item.is_empty() {
+                line.push_str(" · ");
+                line.push_str(&status.current_item);
+            }
+            if !status.last_error.is_empty() {
+                line.push_str(" · ");
+                line.push_str(&status.last_error);
+            }
+            line
+        }
+    }
+}
+
+fn update_tooltip() {
+    let (tray, text) = {
+        let state = app().lock().expect("app lock");
+        let text = match &state.host {
+            Some(host) => status_line(host),
+            None => "Ядро не запущено".to_string(),
+        };
+        (state.tray, text)
+    };
+    set_status(text.clone());
+    let mut icon = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: tray,
+        uID: 1,
+        uFlags: NIF_TIP,
+        ..Default::default()
+    };
+    copy_tip(&mut icon, &text);
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &icon);
+    }
+}
+
+fn copy_tip(icon: &mut NOTIFYICONDATAW, text: &str) {
+    for (slot, value) in icon.szTip.iter_mut().zip(text.encode_utf16()) {
+        *slot = value;
+    }
+}
+
+fn add_icon(tray: HWND) {
+    let icon = unsafe { LoadIconW(HINSTANCE(0), IDI_APPLICATION) }.unwrap_or_default();
+    let mut data = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: tray,
+        uID: 1,
+        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+        uCallbackMessage: WM_TRAY,
+        hIcon: icon,
+        ..Default::default()
+    };
+    copy_tip(&mut data, "Apple Ecosystem");
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_ADD, &data);
+    }
+}
+
+fn remove_icon(tray: HWND) {
+    let data = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: tray,
+        uID: 1,
+        ..Default::default()
+    };
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_DELETE, &data);
+    }
+}
+
+fn show_menu(tray: HWND) {
+    let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
+        return;
+    };
+    unsafe {
+        let _ = AppendMenuW(menu, MF_STRING, 1, w!("Настройки…"));
+        let _ = AppendMenuW(menu, MF_STRING, 2, w!("Пауза / продолжить"));
+        let _ = AppendMenuW(menu, MF_STRING, 3, w!("Заставка"));
+        let _ = AppendMenuW(menu, MF_STRING, 4, w!("Перезапустить ядро"));
+        let _ = AppendMenuW(menu, MF_STRING, 5, w!("Выход"));
+    }
+    let mut point = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut point);
+        let _ = SetForegroundWindow(tray);
+        let _ = TrackPopupMenu(
+            menu,
+            TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
+            point.x,
+            point.y,
+            0,
+            tray,
+            None,
+        );
+        let _ = PostMessageW(tray, 0, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu);
+    }
+}
+
+unsafe extern "system" fn tray_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match message {
+        WM_TRAY => {
+            let event = (lparam.0 & 0xFFFF) as usize;
+            if event == WM_RBUTTONUP || event == WM_LBUTTONUP {
+                show_menu(hwnd);
+            } else if event == WM_LBUTTONDBLCLK {
+                settings::show();
+            }
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            match (wparam.0 & 0xFFFF) as usize {
+                1 => settings::show(),
+                2 => toggle_pause(),
+                3 => enter_saver(),
+                4 => restart_host(),
+                5 => quit(),
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            update_tooltip();
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            unsafe { PostQuitMessage(0) };
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, message, wparam, lparam),
+    }
+}
+
+pub fn config_snapshot() -> (Config, PathBuf) {
+    let state = app().lock().expect("app lock");
+    (state.config.clone(), state.config_path.clone())
+}
+
+pub fn apply_config(config: Config, path: PathBuf) {
+    {
+        let mut state = app().lock().expect("app lock");
+        state.config = config.clone();
+        state.config_path = path.clone();
+    }
+    if let Err(error) = config.save(&path) {
+        set_status(format!("Не удалось сохранить настройки: {error}"));
+        return;
+    }
+    restart_host();
+    let settings = app().lock().expect("app lock").settings;
+    settings::refresh_status(settings);
+}
+
+pub fn current_status() -> String {
+    let state = app().lock().expect("app lock");
+    match &state.host {
+        Some(host) => status_line(host),
+        None => "Ядро не запущено".to_string(),
+    }
+}

@@ -1,0 +1,845 @@
+//! The Windows host: it creates the surfaces, executes the core's commands and
+//! feeds system facts back into it.
+//!
+//! Nothing here chooses what to show. The core decides; this module owns the
+//! wallpaper layer, the decoders, the saver hand-off, power/session events and
+//! Explorer recovery.
+
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use wallpaper_core::control::ControlCommand;
+use wallpaper_core::engine::{Command, Engine, EngineConfig, Event, HostState, Layer};
+use wallpaper_core::monitor::MonitorRect;
+use wallpaper_core::status::EngineStatus;
+
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{BOOL, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::RemoteDesktop::{
+    WTSRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
+};
+use windows::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent, WaitForSingleObject};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, PeekMessageW, TranslateMessage, HMENU, MSG,
+    PM_REMOVE,
+};
+
+use crate::desktop;
+use crate::devices::{self, Still, Video};
+use crate::transport::HttpTransport;
+
+const SURFACE_CLASS: &str = "WallpaperSurface";
+const NOTIFY_CLASS: &str = "WallpaperNotify";
+const WM_POWERBROADCAST: u32 = 0x0218;
+const WM_WTSSESSION_CHANGE: u32 = 0x02B1;
+const WM_ENDSESSION: u32 = 0x0016;
+const PBT_APMSUSPEND: usize = 0x0004;
+const PBT_APMRESUMESUSPEND: usize = 0x0007;
+const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
+const WTS_SESSION_LOCK: usize = 0x7;
+const WTS_SESSION_UNLOCK: usize = 0x8;
+const WM_INPUT_MESSAGES: [u32; 5] = [0x0200, 0x0201, 0x0204, 0x0100, 0x0104];
+
+/// Configuration handed to a new host thread.
+#[derive(Clone, Debug)]
+pub struct HostOptions {
+    pub config: EngineConfig,
+    pub log_path: Option<PathBuf>,
+}
+
+/// Owns the running host thread.
+pub struct HostHandle {
+    control: Sender<ControlCommand>,
+    status: Arc<Mutex<Option<EngineStatus>>>,
+    logs: Arc<Mutex<Vec<String>>>,
+    error: Arc<Mutex<Option<String>>>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl HostHandle {
+    pub fn spawn(options: HostOptions) -> HostHandle {
+        let (control, receiver) = mpsc::channel();
+        let status = Arc::new(Mutex::new(None));
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        let error = Arc::new(Mutex::new(None));
+        let thread_status = Arc::clone(&status);
+        let thread_logs = Arc::clone(&logs);
+        let thread_error = Arc::clone(&error);
+        let join = std::thread::Builder::new()
+            .name("wallpaper-host".to_string())
+            .spawn(move || {
+                if let Err(failure) = run(
+                    options,
+                    receiver,
+                    thread_status,
+                    thread_logs,
+                    Arc::clone(&thread_error),
+                ) {
+                    if let Ok(mut slot) = thread_error.lock() {
+                        *slot = Some(failure);
+                    }
+                }
+            })
+            .ok();
+        HostHandle {
+            control,
+            status,
+            logs,
+            error,
+            join,
+        }
+    }
+
+    pub fn control(&self, command: ControlCommand) {
+        let _ = self.control.send(command);
+    }
+
+    pub fn status(&self) -> Option<EngineStatus> {
+        self.status.lock().ok().and_then(|status| status.clone())
+    }
+
+    pub fn error(&self) -> Option<String> {
+        self.error.lock().ok().and_then(|error| error.clone())
+    }
+
+    pub fn take_logs(&self) -> Vec<String> {
+        self.logs
+            .lock()
+            .map(|mut logs| std::mem::take(&mut *logs))
+            .unwrap_or_default()
+    }
+
+    pub fn stop(&mut self) {
+        let _ = self.control.send(ControlCommand::Quit);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+impl Drop for HostHandle {
+    fn drop(&mut self) {
+        let _ = self.control.send(ControlCommand::Quit);
+    }
+}
+
+fn event_queue() -> &'static Mutex<Vec<Event>> {
+    static QUEUE: OnceLock<Mutex<Vec<Event>>> = OnceLock::new();
+    QUEUE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn push_event(event: Event) {
+    if let Ok(mut queue) = event_queue().lock() {
+        queue.push(event);
+    }
+}
+
+unsafe extern "system" fn surface_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if WM_INPUT_MESSAGES.contains(&message) {
+        push_event(Event::Input);
+        return LRESULT(0);
+    }
+    if message == 0x0014 {
+        // WM_ERASEBKGND: the decoder owns every pixel.
+        return LRESULT(1);
+    }
+    DefWindowProcW(hwnd, message, wparam, lparam)
+}
+
+unsafe extern "system" fn notify_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match message {
+        WM_POWERBROADCAST => match wparam.0 {
+            PBT_APMSUSPEND => push_event(Event::Suspend),
+            PBT_APMRESUMESUSPEND | PBT_APMRESUMEAUTOMATIC => push_event(Event::Resume),
+            _ => {}
+        },
+        WM_WTSSESSION_CHANGE => match wparam.0 {
+            WTS_SESSION_LOCK => push_event(Event::SessionLocked),
+            WTS_SESSION_UNLOCK => push_event(Event::SessionUnlocked),
+            _ => {}
+        },
+        WM_ENDSESSION => {
+            if wparam.0 != 0 {
+                push_event(Event::Stop);
+            }
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, message, wparam, lparam)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SurfaceKind {
+    Video,
+    Still,
+}
+
+struct Surface {
+    hwnd: HWND,
+    rect: MonitorRect,
+    video: Option<Video>,
+    still: Option<Still>,
+    kind: SurfaceKind,
+    item: PathBuf,
+    position_ms: f64,
+    play: bool,
+    looping: bool,
+    alpha: [f64; 2],
+    still_pair: Option<(PathBuf, PathBuf)>,
+    still_weight: f64,
+}
+
+impl Surface {
+    fn new(instance: HINSTANCE, rect: MonitorRect) -> Surface {
+        let hwnd = desktop::create_surface(instance, SURFACE_CLASS, rect);
+        let video = if hwnd.0 != 0 {
+            Video::new(hwnd).ok()
+        } else {
+            None
+        };
+        Surface {
+            hwnd,
+            rect,
+            video,
+            still: None,
+            kind: SurfaceKind::Video,
+            item: PathBuf::new(),
+            position_ms: 0.0,
+            play: false,
+            looping: true,
+            alpha: [1.0, 0.0],
+            still_pair: None,
+            still_weight: 0.0,
+        }
+    }
+
+    fn usable(&self) -> bool {
+        self.hwnd.0 != 0 && desktop::is_alive(self.hwnd)
+    }
+
+    fn ensure_video(&mut self) -> Result<&mut Video, String> {
+        if self.video.is_none() {
+            self.video = Some(Video::new(self.hwnd)?);
+        }
+        self.video
+            .as_mut()
+            .ok_or_else(|| "the video surface is unavailable".to_string())
+    }
+
+    fn open_video(
+        &mut self,
+        path: &PathBuf,
+        position_ms: f64,
+        play: bool,
+        looping: bool,
+    ) -> Result<(), String> {
+        let video = self.ensure_video()?;
+        video.close(1);
+        video.close(0);
+        video.open(0, path, false)?;
+        video.set_active(0);
+        video.set_loop(looping);
+        video.set_alpha(0, 1.0);
+        video.set_alpha(1, 0.0);
+        if position_ms > 0.0 {
+            video.seek_ms(position_ms);
+        }
+        if play {
+            video.play();
+        } else {
+            video.pause();
+        }
+        self.kind = SurfaceKind::Video;
+        self.item = path.clone();
+        self.position_ms = position_ms;
+        self.play = play;
+        self.looping = looping;
+        self.alpha = [1.0, 0.0];
+        Ok(())
+    }
+
+    fn crossfade(&mut self, path: &PathBuf, slot: u8) -> Result<(), String> {
+        let video = self.ensure_video()?;
+        video.close(slot);
+        video.open(slot, path, true)?;
+        video.set_loop(false);
+        video.set_alpha(slot, 0.0);
+        video.play();
+        self.alpha[slot as usize] = 0.0;
+        Ok(())
+    }
+
+    fn ensure_still(&mut self) -> Result<&mut Still, String> {
+        if self.still.is_none() {
+            self.still = Some(Still::new(self.hwnd, self.rect.w, self.rect.h)?);
+        }
+        self.still
+            .as_mut()
+            .ok_or_else(|| "the still surface is unavailable".to_string())
+    }
+
+    fn place(&self, saver: bool, worker: HWND, show: bool) {
+        desktop::place_surface(self.hwnd, self.rect, saver, worker, show);
+    }
+
+    fn restore(&mut self) -> Result<(), String> {
+        match self.kind {
+            SurfaceKind::Video if !self.item.as_os_str().is_empty() => {
+                let item = self.item.clone();
+                self.open_video(&item, self.position_ms, self.play, self.looping)
+            }
+            SurfaceKind::Still => {
+                if let Some((base, over)) = self.still_pair.clone() {
+                    let weight = self.still_weight;
+                    let still = self.ensure_still()?;
+                    still.set(&base, Some(&over))?;
+                    still.render(weight);
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+struct Host {
+    instance: HINSTANCE,
+    notify: HWND,
+    worker: HWND,
+    surfaces: Vec<Surface>,
+    visible: bool,
+    saver: bool,
+    cursor_hidden: bool,
+    awaiting: Option<u8>,
+    video_error: String,
+    state_dir: PathBuf,
+    enter_saver: HANDLE,
+    saver_active: HANDLE,
+    host_ready: HANDLE,
+    since_maintain: Instant,
+}
+
+impl Host {
+    fn new(config: &EngineConfig, monitors: Vec<MonitorRect>) -> Result<Host, String> {
+        let module = unsafe { GetModuleHandleW(PCWSTR::null()) }
+            .map_err(|error| format!("cannot read the module handle: {error}"))?;
+        let instance = HINSTANCE(module.0);
+        desktop::register_class(instance, SURFACE_CLASS, Some(surface_proc))?;
+        desktop::register_class(instance, NOTIFY_CLASS, Some(notify_proc))?;
+
+        let class = desktop::wide(NOTIFY_CLASS);
+        let title = desktop::wide("Wallpaper host");
+        let notify = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                PCWSTR(class.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                Default::default(),
+                0,
+                0,
+                0,
+                0,
+                HWND(0),
+                HMENU(0),
+                instance,
+                None,
+            )
+        };
+        if notify.0 == 0 {
+            return Err("cannot create the host window".to_string());
+        }
+        unsafe {
+            let _ = WTSRegisterSessionNotification(notify, NOTIFY_FOR_THIS_SESSION);
+        }
+
+        let enter_saver = create_event("Local\\WallpaperEnterSaver", false);
+        let host_ready = create_event("Local\\WallpaperHostReady", true);
+        let saver_active = create_event("Local\\WallpaperSaverActive", true);
+
+        let worker = desktop::request_worker().0;
+        let mut surfaces = Vec::with_capacity(monitors.len());
+        for rect in monitors {
+            let surface = Surface::new(instance, rect);
+            if !surface.usable() {
+                return Err("cannot create a wallpaper surface".to_string());
+            }
+            surfaces.push(surface);
+        }
+        if surfaces.is_empty() {
+            return Err("no monitors were found".to_string());
+        }
+
+        Ok(Host {
+            instance,
+            notify,
+            worker,
+            surfaces,
+            visible: false,
+            saver: false,
+            cursor_hidden: false,
+            awaiting: None,
+            video_error: String::new(),
+            state_dir: config.state_dir.clone(),
+            enter_saver,
+            saver_active,
+            host_ready,
+            since_maintain: Instant::now(),
+        })
+    }
+
+    fn host_state(&self) -> HostState {
+        let (_, minutes) = desktop::local_clock();
+        let position = self
+            .surfaces
+            .iter()
+            .find_map(|surface| surface.video.as_ref().map(|video| video.frame_ms()))
+            .unwrap_or(0.0);
+        let duration = self
+            .surfaces
+            .iter()
+            .find_map(|surface| surface.video.as_ref().map(|video| video.duration_ms()))
+            .unwrap_or(0.0);
+        HostState {
+            idle_ms: desktop::idle_ms(),
+            fullscreen: self
+                .surfaces
+                .iter()
+                .any(|surface| desktop::foreground_covers(surface.rect)),
+            local_minutes: minutes,
+            position_ms: position,
+            duration_ms: duration,
+        }
+    }
+
+    fn place_all(&mut self) {
+        for surface in &self.surfaces {
+            surface.place(self.saver, self.worker, self.visible);
+        }
+    }
+
+    fn set_cursor(&mut self, show: bool) {
+        if self.cursor_hidden == !show {
+            return;
+        }
+        desktop::show_cursor(show);
+        self.cursor_hidden = !show;
+    }
+
+    fn apply(&mut self, commands: Vec<Command>) {
+        for command in commands {
+            match command {
+                Command::Open {
+                    path,
+                    position_ms,
+                    play,
+                    looping,
+                } => {
+                    self.awaiting = Some(0);
+                    for surface in &mut self.surfaces {
+                        if let Err(error) = surface.open_video(&path, position_ms, play, looping) {
+                            self.video_error = error;
+                        }
+                    }
+                }
+                Command::Crossfade { path, slot, .. } => {
+                    self.awaiting = Some(slot);
+                    for surface in &mut self.surfaces {
+                        if let Err(error) = surface.crossfade(&path, slot) {
+                            self.video_error = error;
+                        }
+                    }
+                }
+                Command::CancelCrossfade { slot } => {
+                    for surface in &mut self.surfaces {
+                        if let Some(video) = &mut surface.video {
+                            video.close(slot);
+                        }
+                        surface.alpha[slot as usize] = 0.0;
+                    }
+                }
+                Command::Alpha { slot, alpha } => {
+                    for surface in &mut self.surfaces {
+                        if let Some(video) = &mut surface.video {
+                            video.set_alpha(slot, alpha);
+                            if alpha >= 0.999 {
+                                video.set_active(slot);
+                            }
+                        }
+                        surface.alpha[slot as usize] = alpha;
+                    }
+                }
+                Command::Seek { position_ms } => {
+                    for surface in &mut self.surfaces {
+                        if let Some(video) = &mut surface.video {
+                            video.seek_ms(position_ms);
+                        }
+                        surface.position_ms = position_ms;
+                    }
+                }
+                Command::Play => {
+                    for surface in &mut self.surfaces {
+                        if let Some(video) = &mut surface.video {
+                            video.play();
+                        }
+                        surface.play = true;
+                    }
+                }
+                Command::Pause => {
+                    for surface in &mut self.surfaces {
+                        if let Some(video) = &mut surface.video {
+                            video.pause();
+                        }
+                        surface.play = false;
+                    }
+                }
+                Command::Rate(rate) => {
+                    for surface in &mut self.surfaces {
+                        if let Some(video) = &mut surface.video {
+                            video.set_rate(rate);
+                        }
+                    }
+                }
+                Command::Loop(looping) => {
+                    for surface in &mut self.surfaces {
+                        if let Some(video) = &mut surface.video {
+                            video.set_loop(looping);
+                        }
+                        surface.looping = looping;
+                    }
+                }
+                Command::Show => {
+                    self.visible = true;
+                    self.place_all();
+                }
+                Command::Hide => {
+                    self.visible = false;
+                    self.place_all();
+                }
+                Command::Place(layer) => {
+                    self.saver = layer == Layer::Fullscreen;
+                    if !self.saver {
+                        let (worker, _) = desktop::request_worker();
+                        if worker.0 != 0 {
+                            self.worker = worker;
+                        }
+                    }
+                    self.place_all();
+                }
+                Command::Cursor(show) => self.set_cursor(show),
+                Command::Still { base, over } => {
+                    for surface in &mut self.surfaces {
+                        match surface.ensure_still() {
+                            Ok(still) => {
+                                if let Err(error) = still.set(&base, Some(&over)) {
+                                    self.video_error = error;
+                                }
+                            }
+                            Err(error) => self.video_error = error,
+                        }
+                        surface.kind = SurfaceKind::Still;
+                        surface.still_pair = Some((base.clone(), over.clone()));
+                        surface.still_weight = 0.0;
+                        if let Some(still) = &mut surface.still {
+                            still.render(0.0);
+                        }
+                    }
+                }
+                Command::StillWeight(weight) => {
+                    for surface in &mut self.surfaces {
+                        if let Some(still) = &mut surface.still {
+                            still.render(weight);
+                        }
+                        surface.still_weight = weight;
+                    }
+                }
+                Command::SaveStore(store) => {
+                    let _ = store.save(self.state_dir.join("state.ini"));
+                }
+                Command::Shutdown => {}
+            }
+        }
+    }
+
+    fn poll_devices(&mut self) {
+        if let Some(slot) = self.awaiting {
+            let ready = self.surfaces.iter().any(|surface| {
+                surface
+                    .video
+                    .as_ref()
+                    .map(|video| video.slot_frame_ms(slot) > 0.0)
+                    .unwrap_or(false)
+            });
+            if ready {
+                self.awaiting = None;
+                push_event(Event::FirstFrame { slot });
+            }
+        }
+
+        let mut failures = Vec::new();
+        let mut eos = false;
+        for surface in &mut self.surfaces {
+            if let Some(video) = &mut surface.video {
+                if video.pump() {
+                    eos = true;
+                }
+                let error = video.error();
+                if !error.is_empty() && error != self.video_error {
+                    failures.push(error);
+                }
+                surface.position_ms = video.frame_ms();
+            }
+        }
+        if eos {
+            push_event(Event::Eos);
+        }
+        for error in failures {
+            self.video_error = error.clone();
+            push_event(Event::Failed(error));
+        }
+    }
+
+    /// Explorer restarts destroy the child windows; displays come and go.
+    fn maintain(&mut self, config: &EngineConfig) {
+        if self.since_maintain.elapsed() < Duration::from_millis(1500) {
+            return;
+        }
+        self.since_maintain = Instant::now();
+
+        let monitors = desktop::enumerate_monitors(config.primary_only);
+        let layout_changed = monitors.len() != self.surfaces.len()
+            || monitors
+                .iter()
+                .zip(&self.surfaces)
+                .any(|(monitor, surface)| *monitor != surface.rect);
+        let dead = self.surfaces.iter().any(|surface| !surface.usable());
+        if layout_changed || dead {
+            if !monitors.is_empty() {
+                self.rebuild(monitors.clone());
+                push_event(Event::Displays(monitors));
+            }
+            return;
+        }
+
+        if !self.saver && self.worker.0 != 0 {
+            let detached = self
+                .surfaces
+                .iter()
+                .any(|surface| desktop::parent_of(surface.hwnd) != self.worker);
+            if detached {
+                let (worker, _) = desktop::request_worker();
+                if worker.0 != 0 {
+                    self.worker = worker;
+                    self.place_all();
+                }
+            }
+        }
+    }
+
+    fn rebuild(&mut self, monitors: Vec<MonitorRect>) {
+        for surface in &mut self.surfaces {
+            surface.video = None;
+            surface.still = None;
+            desktop::destroy(surface.hwnd);
+        }
+        self.surfaces.clear();
+        for rect in monitors {
+            let surface = Surface::new(self.instance, rect);
+            if surface.usable() {
+                self.surfaces.push(surface);
+            }
+        }
+        self.worker = if self.saver {
+            HWND(0)
+        } else {
+            desktop::request_worker().0
+        };
+        for surface in &mut self.surfaces {
+            if let Err(error) = surface.restore() {
+                self.video_error = error;
+            }
+        }
+        self.place_all();
+    }
+
+    fn saver_requested(&self) -> bool {
+        unsafe { WaitForSingleObject(self.enter_saver, 0).0 == 0 }
+    }
+
+    fn publish_saver(&self, active: bool) {
+        unsafe {
+            if active {
+                let _ = SetEvent(self.saver_active);
+            } else {
+                let _ = ResetEvent(self.saver_active);
+            }
+        }
+    }
+
+    fn announce_ready(&self) {
+        unsafe {
+            let _ = SetEvent(self.host_ready);
+        }
+    }
+
+    fn shutdown(&mut self) {
+        self.set_cursor(true);
+        self.publish_saver(false);
+        unsafe {
+            let _ = ResetEvent(self.host_ready);
+        }
+        for surface in &mut self.surfaces {
+            surface.video = None;
+            surface.still = None;
+            desktop::destroy(surface.hwnd);
+        }
+        self.surfaces.clear();
+        desktop::destroy(self.notify);
+    }
+}
+
+fn create_event(name: &str, manual: bool) -> HANDLE {
+    let name = desktop::wide(name);
+    unsafe {
+        CreateEventW(None, BOOL(manual as i32), BOOL(0), PCWSTR(name.as_ptr())).unwrap_or(HANDLE(0))
+    }
+}
+
+fn pump_messages() -> bool {
+    let mut message = MSG::default();
+    while unsafe { PeekMessageW(&mut message, HWND(0), 0, 0, PM_REMOVE) }.as_bool() {
+        if message.message == 0x0012 {
+            return false;
+        }
+        unsafe {
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+    true
+}
+
+fn run(
+    options: HostOptions,
+    control: Receiver<ControlCommand>,
+    status: Arc<Mutex<Option<EngineStatus>>>,
+    logs: Arc<Mutex<Vec<String>>>,
+    error: Arc<Mutex<Option<String>>>,
+) -> Result<(), String> {
+    unsafe {
+        devices::gst_init(std::ptr::null_mut(), std::ptr::null_mut());
+    }
+
+    let config = options.config;
+    let (date, _) = desktop::local_clock();
+    let transport: Arc<dyn wallpaper_core::aerials::http::Transport> = Arc::new(HttpTransport);
+    let mut engine = Engine::new(config.clone(), date, transport)?;
+    let monitors = desktop::enumerate_monitors(config.primary_only);
+    engine.set_monitors(monitors.clone());
+
+    let mut host = Host::new(&config, monitors)?;
+    let mut log_file = options.log_path.and_then(|path| {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .ok()
+    });
+
+    let initial = engine.start(&host.host_state());
+    host.apply(initial);
+    host.announce_ready();
+    let mut last = Instant::now();
+
+    loop {
+        if !pump_messages() {
+            engine.stop();
+        }
+
+        if host.saver_requested() {
+            let commands = engine.control(ControlCommand::Enter);
+            host.apply(commands);
+        }
+
+        loop {
+            match control.try_recv() {
+                Ok(ControlCommand::Quit) => engine.stop(),
+                Ok(command) => {
+                    let commands = engine.control(command);
+                    host.apply(commands);
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => engine.stop(),
+            }
+        }
+
+        let pending: Vec<Event> = event_queue()
+            .lock()
+            .map(|mut queue| std::mem::take(&mut *queue))
+            .unwrap_or_default();
+        for event in pending {
+            let commands = engine.handle(event);
+            host.apply(commands);
+        }
+
+        let dt = last.elapsed().as_secs_f64() * 1000.0;
+        last = Instant::now();
+        let state = host.host_state();
+        let commands = engine.tick(dt, &state);
+        host.apply(commands);
+        host.poll_devices();
+        host.maintain(&config);
+
+        let snapshot = engine.status(&state);
+        host.publish_saver(snapshot.saver_active);
+        if let Ok(mut slot) = status.lock() {
+            *slot = Some(snapshot);
+        }
+        let lines = engine.take_log();
+        if !lines.is_empty() {
+            if let Ok(mut buffer) = logs.lock() {
+                buffer.extend(lines.iter().cloned());
+                if buffer.len() > 400 {
+                    let cut = buffer.len() - 400;
+                    buffer.drain(..cut);
+                }
+            }
+            if let Some(file) = &mut log_file {
+                use std::io::Write;
+                for line in &lines {
+                    let _ = writeln!(file, "{line}");
+                }
+                let _ = file.flush();
+            }
+        }
+
+        if !engine.is_running() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    host.shutdown();
+    if let Ok(mut guard) = error.lock() {
+        if guard.is_none() {
+            *guard = None;
+        }
+    }
+    Ok(())
+}

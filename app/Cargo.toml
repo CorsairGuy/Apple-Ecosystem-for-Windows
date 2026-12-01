@@ -1,0 +1,16 @@
+[package]
+name = "apple-ecosystem-windows"
+description = "Tray and settings shell for the wallpaper engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "apple-ecosystem-windows"
+path = "src/main.rs"
+
+[dependencies]
+wallpaper-core.workspace = true
+wallpaper = { path = "../wallpaper" }
+windows.workspace = true

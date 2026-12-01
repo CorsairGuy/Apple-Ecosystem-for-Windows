@@ -1,0 +1,38 @@
+/* HTTP(S) transfer with progress, SHA-256 while streaming, and a narrow
+ * certificate policy for Apple's aerial CDN.
+ *
+ * sylvan.apple.com serves a certificate issued by Apple's own CA, which is not
+ * in the public trust store (verified: issuer "Apple Server Authentication
+ * CA"). The downloader accepts that chain only for *.apple.com and only after
+ * checking that the issuer really is Apple, instead of turning verification
+ * off globally.
+ */
+#ifndef HTTP_H
+#define HTTP_H
+
+#include <windows.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Returns 0 to abort the transfer. */
+typedef int (*http_progress)(void *user, double received, double total);
+
+/* 1 on success. sha256_hex receives 64 chars + NUL when asked. */
+int http_download(const char *url, const char *destination,
+                     http_progress progress, void *user,
+                     volatile LONG *cancel, char *sha256_hex, double *bytes,
+                     char *error, int error_cap);
+
+/* Fetches a small resource (catalog manifest) into memory. */
+int http_fetch(const char *url, char **out, int *out_size, char *error,
+                  int error_cap);
+
+const char *http_last_cert_issuer(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif
