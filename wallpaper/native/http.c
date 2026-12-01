@@ -1,6 +1,7 @@
 /* WinHTTP transfer: streams to disk, hashes on the fly, reports progress. */
 #define _CRT_SECURE_NO_WARNINGS
 #include "http.h"
+#include "apple_ca.h"
 
 #include <winhttp.h>
 #include <wincrypt.h>
@@ -87,21 +88,43 @@ static int is_apple_host(const wchar_t *host) {
   return 0;
 }
 
-/* Reads the peer certificate of an established request and verifies that the
- * issuer chain belongs to Apple. Returns 1 when the certificate is Apple's. */
+/* Verifies the peer certificate cryptographically against the pinned Apple
+ * intermediate CA that issues *.apple.com aerial hosts.
+ *
+ * The earlier version ignored the unknown CA and then only looked for the
+ * word "Apple" in the issuer's display name, so any self-signed certificate
+ * claiming that name was accepted. Here the leaf's signature has to verify
+ * under the pinned CA's public key, and both certificates have to be inside
+ * their validity windows. Only *.apple.com hosts ever reach this check. */
 static int remember_certificate(HINTERNET request) {
-  PCCERT_CONTEXT context = NULL;
-  DWORD size = sizeof context;
-  if (!WinHttpQueryOption(request, WINHTTP_OPTION_SERVER_CERT_CONTEXT, &context,
+  PCCERT_CONTEXT leaf = NULL;
+  DWORD size = sizeof leaf;
+  if (!WinHttpQueryOption(request, WINHTTP_OPTION_SERVER_CERT_CONTEXT, &leaf,
                           &size) ||
-      !context)
+      !leaf)
     return 0;
+
   char issuer[256] = {0};
-  CertGetNameStringA(context, CERT_NAME_SIMPLE_DISPLAY_TYPE,
+  CertGetNameStringA(leaf, CERT_NAME_SIMPLE_DISPLAY_TYPE,
                      CERT_NAME_ISSUER_FLAG, NULL, issuer, sizeof issuer);
   snprintf(g_cert_issuer, sizeof g_cert_issuer, "%s", issuer);
-  int apple = strstr(issuer, "Apple") != NULL;
-  CertFreeCertificateContext(context);
+
+  PCCERT_CONTEXT ca = CertCreateCertificateContext(
+      X509_ASN_ENCODING, kAppleServerCa, kAppleServerCaLength);
+  int apple = 0;
+  if (ca) {
+    FILETIME now;
+    GetSystemTimeAsFileTime(&now);
+    if (CertVerifyTimeValidity(&now, leaf->pCertInfo) == 0 &&
+        CertVerifyTimeValidity(&now, ca->pCertInfo) == 0 &&
+        CryptVerifyCertificateSignature(0, X509_ASN_ENCODING,
+                                        leaf->pbCertEncoded,
+                                        leaf->cbCertEncoded,
+                                        &ca->pCertInfo->SubjectPublicKeyInfo))
+      apple = 1;
+    CertFreeCertificateContext(ca);
+  }
+  CertFreeCertificateContext(leaf);
   return apple;
 }
 
@@ -226,7 +249,8 @@ static int open_request(const wchar_t *url, int allow_apple_ca,
   }
   if (allow_apple_ca && secure && is_apple_host(host) &&
       !remember_certificate(out->request)) {
-    snprintf(error, error_cap, "certificate is not Apple's (%s)",
+    snprintf(error, error_cap,
+             "certificate chain does not verify against Apple's CA (%s)",
              g_cert_issuer);
     close_handles(out);
     return 0;
