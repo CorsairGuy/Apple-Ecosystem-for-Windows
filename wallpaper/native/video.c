@@ -763,6 +763,10 @@ int video_open(Video *v, int slot, const char *path, int align,
    * needs no shader. */
   g_object_set(s->mixpad, "alpha", 0.0, "sizing-policy", 1, "xpos", 0, "ypos", 0,
                "width", v->width, "height", v->height, NULL);
+  /* Keep the outgoing picture when it ends before the next download or
+   * decoder is ready; otherwise the compositor can expose black. */
+  if (g_object_class_find_property(G_OBJECT_GET_CLASS(s->mixpad), "repeat-after-eos"))
+    g_object_set(s->mixpad, "repeat-after-eos", TRUE, NULL);
 
   gst_bin_add_many(GST_BIN(v->pipeline), s->source, s->queue, NULL);
   g_signal_connect(s->source, "pad-added", G_CALLBACK(on_pad_added), s);

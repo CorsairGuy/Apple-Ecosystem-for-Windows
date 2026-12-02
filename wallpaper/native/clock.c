@@ -67,7 +67,13 @@ static void paint_clock(HWND hwnd, Clock *c, int animate) {
   t=t*t*(3.0-2.0*t);
   for (size_t i=0, n=(size_t)c->w*c->h; i<n; i++) {
     unsigned char alpha=(unsigned char)(pa[4*i]*t+pb[4*i]*(1.0-t));
-    pa[4*i]=pa[4*i+1]=pa[4*i+2]=pa[4*i+3]=alpha;
+    /* Date is white; the large digits have a subtle cool silver gradient. */
+    int y=(int)(i/(size_t)c->w);
+    int shade=y < c->h*19/100 ? 255 : 255 - 22*(y-c->h*19/100)/(c->h*81/100+1);
+    pa[4*i]=(unsigned char)(alpha*(shade+255)/2/255);
+    pa[4*i+1]=(unsigned char)(alpha*(shade+248)/2/255);
+    pa[4*i+2]=(unsigned char)(alpha*shade/255);
+    pa[4*i+3]=alpha;
   }
   POINT dst={c->x,c->y}, src={0,0}; SIZE size={c->w,c->h};
   BLENDFUNCTION blend={AC_SRC_OVER,0,255,AC_SRC_ALPHA};

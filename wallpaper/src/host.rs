@@ -394,6 +394,15 @@ impl Ease {
 mod tests {
     use super::*;
 
+    #[test]
+    fn prefetch_follows_shuffle_and_never_guesses_next_pass() {
+        let urls = ["first".into(), "second".into(), "third".into()];
+        assert_eq!(next_prefetch(&urls, &[2, 0, 1], 2), Some("first"));
+        assert_eq!(next_prefetch(&urls, &[2, 0, 1], 0), Some("second"));
+        assert_eq!(next_prefetch(&urls, &[2, 0, 1], 1), None);
+        assert_eq!(next_prefetch(&urls, &[2, 0, 1], 3), None);
+    }
+
     /// A 240 fps clip must be stepped eight times more often than a 30 fps one
     /// for the same eased speed; the old fixed 30 fps cadence ran the ease
     /// eight times too slowly on Apple's high-frame-rate clips.
@@ -1620,6 +1629,15 @@ fn note(log_file: &mut Option<std::fs::File>, text: &str) {
     }
 }
 
+// The engine reshuffles at the end of a pass; until it does so there is no
+// known successor. Never guess from catalog order and evict the current clip.
+fn next_prefetch<'a>(urls: &'a [String], order: &[usize], current: usize) -> Option<&'a str> {
+    let position = order.iter().position(|&index| index == current)?;
+    let next = *order.get(position + 1)?;
+    if next == current { return None; }
+    urls.get(next).map(String::as_str)
+}
+
 fn run(
     options: HostOptions,
     control: Receiver<ControlCommand>,
@@ -1730,10 +1748,8 @@ fn run(
             let urls = engine.catalog_urls();
             if urls.len() > 1 {
                 let index = engine.playlist_index();
-                if let Some(next) = urls.get(index + 1).or_else(|| urls.first()) {
-                    if next != urls.get(index).unwrap_or(next) {
-                        crate::memory::prefetch(next);
-                    }
+                if let Some(next) = next_prefetch(&urls, engine.playlist_order(), index) {
+                    crate::memory::prefetch(next);
                 }
             }
         }
