@@ -27,7 +27,7 @@ static void mask_text(HDC dc, int w, int h, const wchar_t *date,
       ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Inter");
   HFONT clock = CreateFontW(-big, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
       DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-      ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Nunito");
+      ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Inter");
   HGDIOBJ original = SelectObject(dc, label);
   RECT date_rect = {0, h * 3 / 100, w, h * 25 / 100};
   DrawTextW(dc, date, -1, &date_rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);

@@ -22,18 +22,14 @@ extern "C" {
 }
 
 fn load_clock_font() {
-    static FONT: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+    static FONT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     FONT.get_or_init(|| {
         static DATA: &[u8] = include_bytes!("../assets/Inter.ttf");
         let mut count = 0u32;
         let handle = unsafe { windows::Win32::Graphics::Gdi::AddFontMemResourceEx(
             DATA.as_ptr().cast(), DATA.len() as u32, None, &mut count,
         ) };
-        static ROUNDED: &[u8] = include_bytes!("../assets/Nunito.ttf");
-        let rounded = unsafe { windows::Win32::Graphics::Gdi::AddFontMemResourceEx(
-            ROUNDED.as_ptr().cast(), ROUNDED.len() as u32, None, &mut count,
-        ) };
-        (handle.0 as usize, rounded.0 as usize)
+        handle.0 as usize
     });
 }
 use wallpaper_core::monitor::MonitorRect;
