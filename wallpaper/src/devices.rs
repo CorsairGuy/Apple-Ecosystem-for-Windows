@@ -71,6 +71,12 @@ extern "C" {
     pub fn http_last_route() -> *const c_char;
 
     pub fn http_stream_open(url: *const c_char, error: *mut c_char, cap: c_int) -> *mut c_void;
+    pub fn http_stream_open_at(
+        url: *const c_char,
+        offset: c_double,
+        error: *mut c_char,
+        cap: c_int,
+    ) -> *mut c_void;
     pub fn http_stream_total(stream: *mut c_void) -> c_double;
     pub fn http_stream_read(
         stream: *mut c_void,
@@ -467,9 +473,22 @@ unsafe impl Send for Stream {}
 
 impl Stream {
     pub fn open(url: &str) -> Result<Stream, String> {
+        Stream::open_at(url, 0.0)
+    }
+
+    /// Opens the body at `offset` bytes, so an interrupted transfer resumes
+    /// where it stopped instead of downloading the whole clip again.
+    pub fn open_at(url: &str, offset: f64) -> Result<Stream, String> {
         let url = CString::new(url).map_err(|error| error.to_string())?;
         let mut error = buffer(512);
-        let raw = unsafe { http_stream_open(url.as_ptr(), error.as_mut_ptr(), error.len() as c_int) };
+        let raw = unsafe {
+            http_stream_open_at(
+                url.as_ptr(),
+                offset,
+                error.as_mut_ptr(),
+                error.len() as c_int,
+            )
+        };
         if raw.is_null() {
             return Err(non_empty(error_text(&error), "download failed"));
         }

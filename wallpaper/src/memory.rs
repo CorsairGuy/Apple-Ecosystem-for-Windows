@@ -196,6 +196,12 @@ pub fn prefetch(url: &str) {
     }
 }
 
+/// How many times a dropped transfer is resumed before the clip is given up.
+/// The CDN and a proxy both drop long reads; restarting a multi-hundred-
+/// megabyte clip from zero on every drop meant nothing ever finished on the
+/// reference network.
+const TRANSFER_ATTEMPTS: usize = 8;
+
 fn download(clip: Arc<Clip>, url: String) {
     let mut body = Vec::new();
     let result = (|| -> Result<(), String> {
@@ -204,16 +210,73 @@ fn download(clip: Arc<Clip>, url: String) {
         // answered for the plain-text URL (a 503 with an empty body), which
         // opened as "not a video". TLS is verified by the WinHTTP layer, with
         // Apple's CA pinned for Apple hosts.
-        let stream = devices::Stream::open(&url)?;
-        let expected = stream.total();
-        let mut buffer = vec![0u8; 1 << 20];
+        let mut expected = 0.0f64;
+        let mut attempt = 0usize;
+        let mut last_error = String::new();
         loop {
-            let read = stream.read(&mut buffer)?;
-            if read == 0 {
+            let offset = body.len() as f64;
+            let stream = match devices::Stream::open_at(&url, offset) {
+                Ok(stream) => stream,
+                Err(error) => {
+                    last_error = error.clone();
+                    if error.contains("ignored the byte range") {
+                        // The peer sent the whole body; the bytes already held
+                        // would overlap it, so this attempt starts over.
+                        body.clear();
+                        expected = 0.0;
+                    }
+                    attempt += 1;
+                    if attempt >= TRANSFER_ATTEMPTS {
+                        return Err(format!("{last_error} (после {attempt} попыток)"));
+                    }
+                    std::thread::sleep(std::time::Duration::from_secs(2));
+                    continue;
+                }
+            };
+            let total = stream.total();
+            if total > 0.0 {
+                expected = expected.max(total);
+            }
+            let mut buffer = vec![0u8; 1 << 20];
+            let mut failed = None;
+            loop {
+                match stream.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        body.extend_from_slice(&buffer[..read]);
+                        *clip.last_progress.lock().expect("progress lock") =
+                            std::time::Instant::now();
+                    }
+                    Err(error) => {
+                        failed = Some(error);
+                        break;
+                    }
+                }
+            }
+            drop(stream);
+            if expected > 0.0 && body.len() as f64 >= expected {
                 break;
             }
-            body.extend_from_slice(&buffer[..read]);
-            *clip.last_progress.lock().expect("progress lock") = std::time::Instant::now();
+            if let Some(error) = &failed {
+                last_error = error.clone();
+            }
+            if expected == 0.0 && failed.is_none() {
+                // No length announced and the body ended cleanly: done.
+                break;
+            }
+            attempt += 1;
+            if attempt >= TRANSFER_ATTEMPTS {
+                if failed.is_some() {
+                    return Err(format!("{last_error} (после {attempt} попыток)"));
+                }
+                return Err(format!(
+                    "truncated: {} of {expected:.0} bytes",
+                    body.len()
+                ));
+            }
+            // A second of pause lets a reset tunnel recover before the range
+            // request asks for the rest.
+            std::thread::sleep(std::time::Duration::from_secs(2));
         }
         // An empty or short body used to count as a finished download: the
         // loopback then served a few zero bytes and GStreamer reported "can't

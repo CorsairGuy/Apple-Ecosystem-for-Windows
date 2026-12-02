@@ -34,6 +34,12 @@ int http_fetch(const char *url, char **out, int *out_size, char *error,
  * NULL on failure. */
 void *http_stream_open(const char *url, char *error, int error_cap);
 
+/* Opens a body starting at `offset`, resuming an interrupted transfer with a
+ * byte range. The peer has to answer with a partial response; a full body is
+ * refused so the caller never appends overlapping bytes. */
+void *http_stream_open_at(const char *url, double offset, char *error,
+                          int error_cap);
+
 /* Content-Length, 0 when the server did not send one. */
 double http_stream_total(void *stream);
 
