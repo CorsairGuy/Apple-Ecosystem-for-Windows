@@ -27,7 +27,7 @@ static void mask_text(HDC dc, int w, int h, const wchar_t *date,
       ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Inter");
   HFONT clock = CreateFontW(-big, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
       DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-      ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Inter");
+      ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Nunito");
   HGDIOBJ original = SelectObject(dc, label);
   RECT date_rect = {0, h * 3 / 100, w, h * 25 / 100};
   DrawTextW(dc, date, -1, &date_rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
@@ -69,6 +69,7 @@ static void paint_clock(HWND hwnd, Clock *c, int animate) {
     unsigned char alpha=(unsigned char)(pa[4*i]*t+pb[4*i]*(1.0-t));
     /* Date is white; the large digits have a subtle cool silver gradient. */
     int y=(int)(i/(size_t)c->w);
+    if (y >= c->h*19/100) alpha=(unsigned char)((unsigned int)alpha*190/255);
     int shade=y < c->h*19/100 ? 255 : 255 - 22*(y-c->h*19/100)/(c->h*81/100+1);
     pa[4*i]=(unsigned char)(alpha*(shade+255)/2/255);
     pa[4*i+1]=(unsigned char)(alpha*(shade+248)/2/255);
