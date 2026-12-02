@@ -18,12 +18,13 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime, GetTickCount};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, FindWindowExW, FindWindowW, GetClassNameW, GetForegroundWindow, GetParent,
+    CreateWindowExW, FindWindowExW, FindWindowW, GetClassNameW, GetForegroundWindow,
+    GetParent, GetWindowTextW,
     GetWindow, GetWindowLongPtrW, GetWindowRect, IsWindow, IsWindowVisible, RegisterClassW,
     SendMessageTimeoutW,
     SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_STYLE, GW_CHILD, GW_HWNDFIRST,
     GW_HWNDNEXT, HCURSOR, HMENU, HWND_TOP, HWND_TOPMOST, SMTO_NORMAL, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WNDCLASSW, WS_CHILD,
+    SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WNDCLASSW, WS_CHILD,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
@@ -74,27 +75,86 @@ pub fn create_surface(instance: HINSTANCE, class: &str, rect: MonitorRect) -> HW
     }
 }
 
-/// Places a surface in the wallpaper layer or fullscreen for the saver.
-pub fn place_surface(hwnd: HWND, rect: MonitorRect, saver: bool, worker: HWND, show: bool) {
+/// Creates the separate fullscreen saver surface. It is never reparented:
+/// the wallpaper window stays in the wallpaper layer for its whole life, and
+/// this one is created once, hidden, and only shown or hidden afterwards.
+pub fn create_saver_window(instance: HINSTANCE, class: &str, rect: MonitorRect) -> HWND {
+    let class_name = wide(class);
+    let title = wide("Saver surface");
+    unsafe {
+        CreateWindowExW(
+            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            PCWSTR(class_name.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            WS_POPUP,
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h,
+            HWND(0),
+            HMENU(0),
+            instance,
+            None,
+        )
+    }
+}
+
+/// Shows or hides the saver surface without activating it.
+pub fn show_saver(hwnd: HWND, rect: MonitorRect, show: bool) {
+    if hwnd.0 == 0 {
+        return;
+    }
+    unsafe {
+        if show {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        } else if IsWindowVisible(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+}
+
+/// Names the window that owns activation, so an enter/leave cycle can be
+/// checked for a focus change rather than described from the code.
+pub fn foreground_note() -> String {
+    unsafe {
+        let window = GetForegroundWindow();
+        if window.0 == 0 {
+            return "none".to_string();
+        }
+        let mut class = [0u16; 128];
+        let mut title = [0u16; 128];
+        let class_len = GetClassNameW(window, &mut class).max(0) as usize;
+        let title_len = GetWindowTextW(window, &mut title).max(0) as usize;
+        format!(
+            "{} \"{}\" (0x{:x})",
+            String::from_utf16_lossy(&class[..class_len]),
+            String::from_utf16_lossy(&title[..title_len]),
+            window.0
+        )
+    }
+}
+
+/// Places the wallpaper surface in the wallpaper layer. This never runs while
+/// the saver is up: the saver has its own window.
+pub fn place_surface(hwnd: HWND, rect: MonitorRect, worker: HWND, show: bool) {
     if hwnd.0 == 0 {
         return;
     }
     let mut style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
-    if saver {
-        style &= !WS_CHILD.0;
-        style |= WS_POPUP.0;
-    } else {
-        style &= !WS_POPUP.0;
-        style |= WS_CHILD.0;
-    }
+    style &= !WS_POPUP.0;
+    style |= WS_CHILD.0;
     unsafe {
         SetWindowLongPtrW(hwnd, GWL_STYLE, style as isize);
     }
-    if saver {
-        unsafe {
-            SetParent(hwnd, HWND(0));
-        }
-    } else if worker.0 != 0 {
+    if worker.0 != 0 && unsafe { GetParent(hwnd) } != worker {
         unsafe {
             SetParent(hwnd, worker);
         }
@@ -106,15 +166,7 @@ pub fn place_surface(hwnd: HWND, rect: MonitorRect, saver: bool, worker: HWND, s
             Default::default()
         };
     unsafe {
-        let _ = SetWindowPos(
-            hwnd,
-            if saver { HWND_TOPMOST } else { HWND_TOP },
-            rect.x,
-            rect.y,
-            rect.w,
-            rect.h,
-            flags,
-        );
+        let _ = SetWindowPos(hwnd, HWND_TOP, rect.x, rect.y, rect.w, rect.h, flags);
         let visible = IsWindowVisible(hwnd).as_bool();
         if show && !visible {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -378,28 +430,6 @@ pub fn hide_cursor_on(hwnd: HWND, hide: bool) {
 
 /// Puts the saver back at the top of the topmost band without touching its
 /// position, size, visibility or focus state.
-pub fn raise_topmost(hwnd: HWND) {
-    if hwnd.0 == 0 {
-        return;
-    }
-    unsafe {
-        let _ = SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-        );
-    }
-}
-
-pub fn bring_to_front(hwnd: HWND) {
-    unsafe {
-        windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd);
-    }
-}
 
 pub fn destroy(hwnd: HWND) {
     if hwnd.0 != 0 {

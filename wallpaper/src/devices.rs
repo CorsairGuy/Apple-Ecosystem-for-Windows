@@ -122,7 +122,14 @@ fn error_text(buffer: &[c_char]) -> String {
 }
 
 fn c_path(path: &Path) -> CString {
-    CString::new(path.to_string_lossy().as_bytes()).unwrap_or_default()
+    // The engine hands local items a \?\ long-path prefix; GStreamer's file
+    // source builds an invalid URI from it, so the plain path is used instead.
+    let text = path.to_string_lossy();
+    let text = text
+        .strip_prefix("\\?\\")
+        .unwrap_or(&text)
+        .to_string();
+    CString::new(text.as_bytes()).unwrap_or_default()
 }
 
 /// One two-slot video surface for a display window.

@@ -293,10 +293,6 @@ impl Ease {
         self.step_ok = ok;
     }
 
-    fn step_ok(&self) -> bool {
-        self.step_ok
-    }
-
     fn play(&mut self) {
         self.ease = None;
         self.rate = 1.0;
@@ -412,7 +408,12 @@ mod tests {
 }
 
 struct Surface {
+    /// The wallpaper window. It lives in the wallpaper layer for the whole
+    /// life of the host and is never reparented.
     hwnd: HWND,
+    /// The saver window for this monitor: created once, topmost, never
+    /// activated, and only ever shown or hidden.
+    saver: HWND,
     rect: MonitorRect,
     video: Option<Video>,
     still: Option<Still>,
@@ -432,18 +433,35 @@ struct Surface {
     fps: f64,
     still_pair: Option<(PathBuf, PathBuf)>,
     still_weight: f64,
+    /// Decoder and picture for the saver window. Separate from the wallpaper's
+    /// so the desktop never loses its frame while the saver is up.
+    saver_video: Option<Video>,
+    saver_still: Option<Still>,
+    saver_prepared: bool,
+    saver_shown: bool,
 }
 
 impl Surface {
     fn new(instance: HINSTANCE, rect: MonitorRect) -> Surface {
         let hwnd = desktop::create_surface(instance, SURFACE_CLASS, rect);
+        let saver = if hwnd.0 != 0 {
+            desktop::create_saver_window(instance, SURFACE_CLASS, rect)
+        } else {
+            HWND(0)
+        };
         let video = if hwnd.0 != 0 {
             Video::new(hwnd).ok()
         } else {
             None
         };
+        let saver_video = if saver.0 != 0 {
+            Video::new(saver).ok()
+        } else {
+            None
+        };
         Surface {
             hwnd,
+            saver,
             rect,
             video,
             still: None,
@@ -459,6 +477,10 @@ impl Surface {
             fps: 0.0,
             still_pair: None,
             still_weight: 0.0,
+            saver_video,
+            saver_still: None,
+            saver_prepared: false,
+            saver_shown: false,
         }
     }
 
@@ -542,8 +564,88 @@ impl Surface {
             .ok_or_else(|| "the still surface is unavailable".to_string())
     }
 
-    fn place(&self, saver: bool, worker: HWND, show: bool) {
-        desktop::place_surface(self.hwnd, self.rect, saver, worker, show);
+    fn place(&self, worker: HWND, show: bool) {
+        desktop::place_surface(self.hwnd, self.rect, worker, show);
+    }
+
+    /// Pre-rolls the saver surface on the same clip at the same position as
+    /// the wallpaper. The window stays hidden until `saver_frame_ms` reports a
+    /// decoded frame, so it can never appear empty.
+    fn prepare_saver(&mut self, path: &PathBuf, position_ms: f64) -> Result<(), String> {
+        let video = self
+            .saver_video
+            .as_mut()
+            .ok_or_else(|| "the saver surface has no decoder".to_string())?;
+        video.close(0);
+        video.close(1);
+        video.open(0, path, false)?;
+        video.set_active(0);
+        video.set_loop(true);
+        video.set_alpha(0, 1.0);
+        video.set_alpha(1, 0.0);
+        if position_ms > 0.0 {
+            video.seek_ms(position_ms);
+        }
+        video.pause();
+        self.saver_prepared = true;
+        Ok(())
+    }
+
+    fn saver_frame_ms(&self) -> f64 {
+        self.saver_video
+            .as_ref()
+            .map_or(0.0, |video| video.slot_frame_ms(0))
+    }
+
+    /// Puts the prepared saver picture on screen without activation.
+    fn reveal_saver(&mut self) {
+        if self.saver.0 == 0 || self.saver_shown {
+            return;
+        }
+        if let Some(video) = &mut self.saver_video {
+            video.redraw();
+            video.play();
+        }
+        desktop::show_saver(self.saver, self.rect, true);
+        self.saver_shown = true;
+    }
+
+    fn show_saver_still(&mut self) {
+        if self.saver.0 == 0 {
+            return;
+        }
+        if self.saver_still.is_none() {
+            self.saver_still = Still::new(self.saver, self.rect.w, self.rect.h).ok();
+        }
+        if let Some(still) = &mut self.saver_still {
+            if let Some((base, over)) = self.still_pair.clone() {
+                let _ = still.set(&base, Some(&over));
+                still.render(self.still_weight);
+            }
+        }
+        desktop::show_saver(self.saver, self.rect, true);
+        self.saver_shown = true;
+    }
+
+    /// Hides the saver at once. Nothing is reparented and the wallpaper window
+    /// keeps the same frame, so the desktop and the pointer come back on this
+    /// message instead of waiting for a seek or a repaint.
+    fn conceal_saver(&mut self) -> Option<f64> {
+        let at = self
+            .saver_video
+            .as_ref()
+            .map(|video| video.frame_ms())
+            .filter(|at| *at > 0.0);
+        if self.saver_shown {
+            desktop::show_saver(self.saver, self.rect, false);
+            self.saver_shown = false;
+        }
+        if let Some(video) = &mut self.saver_video {
+            video.close(0);
+            video.close(1);
+        }
+        self.saver_prepared = false;
+        at
     }
 
     fn restore(&mut self) -> Result<(), String> {
@@ -605,8 +707,13 @@ struct Host {
     /// Last download failure already reported, so a broken clip is not logged
     /// on every retry.
     last_download_log: String,
-    /// Keeps the saver above windows that are themselves topmost.
-    raised_at: Instant,
+    /// The saver surface is prepared and waiting for its first decoded frame.
+    saver_pending: bool,
+    saver_pending_since: Instant,
+    /// Enter/leave cycles since the host started, for the activation check.
+    cycles: u32,
+    /// Foreground window class from the moment the cycle began.
+    focus_before: String,
 }
 
 impl Host {
@@ -687,7 +794,10 @@ impl Host {
             since_maintain: Instant::now(),
             last_tick: Instant::now(),
             last_download_log: String::new(),
-            raised_at: Instant::now(),
+            saver_pending: false,
+            saver_pending_since: Instant::now(),
+            cycles: 0,
+            focus_before: String::new(),
         };
         host.place_all();
         Ok(host)
@@ -722,12 +832,35 @@ impl Host {
     fn throttle_tick(&mut self, log_file: &mut Option<std::fs::File>) {
         let now = Instant::now();
         self.last_tick = now;
-        // A saver has to stay above everything, including windows that are
-        // topmost themselves and windows opened after it appeared.
-        if self.saver && self.raised_at.elapsed() > Duration::from_millis(1_000) {
-            self.raised_at = now;
-            for surface in &self.surfaces {
-                desktop::raise_topmost(surface.hwnd);
+        if self.saver_pending {
+            if self
+                .surfaces
+                .iter()
+                .all(|surface| surface.saver_frame_ms() > 0.0)
+            {
+                self.saver_pending = false;
+                for surface in &mut self.surfaces {
+                    surface.reveal_saver();
+                }
+                let after = desktop::foreground_note();
+                debug(
+                    log_file,
+                    &format!(
+                        "SAVER show cycle={} preroll_ms={:.0} focus_before={} focus_after={}",
+                        self.cycles,
+                        self.saver_pending_since.elapsed().as_secs_f64() * 1000.0,
+                        self.focus_before,
+                        after
+                    ),
+                );
+            } else if self.saver_pending_since.elapsed() > Duration::from_millis(2_500) {
+                // A clip that never pre-rolls must not leave the saver window
+                // up in front of an empty picture.
+                self.saver_pending = false;
+                note(
+                    log_file,
+                    "SAVER not shown: the clip did not pre-roll in 2500 ms",
+                );
             }
         }
         for surface in &mut self.surfaces {
@@ -813,33 +946,88 @@ impl Host {
     /// Moves the windows to the layer the core asked for, at once. The desktop
     /// layer is returned before the picture settles, so the desktop and the
     /// pointer are never held behind a fade.
-    fn apply_place(&mut self, log_file: &mut Option<std::fs::File>) {
-        if !self.saver {
-            let (worker, _) = desktop::request_worker();
-            self.worker = if worker.0 != 0 {
-                worker
-            } else {
-                desktop::fallback_worker()
-            };
-        }
-        self.place_all();
+    /// Prepares the saver surface from the frame the wallpaper is showing and
+    /// reveals it, without activation, once its own first frame is decoded.
+    ///
+    /// The wallpaper window is never moved: it keeps playing behind the saver,
+    /// so leaving costs no seek, no reparent and no repaint, and the desktop
+    /// never falls back to an older frame.
+    fn begin_saver(&mut self, log: &mut Option<std::fs::File>) {
+        self.cycles += 1;
+        self.focus_before = desktop::foreground_note();
+        let mut prepared: Option<i32> = Some(0);
         for surface in &mut self.surfaces {
+            surface.step_probe = None;
+            surface.throttle.hold();
+            surface.throttle.prime();
+            if surface.kind == SurfaceKind::Still && surface.still_pair.is_some() {
+                // A still has no frames to wait for: its saver picture is
+                // painted before the window appears.
+                surface.show_saver_still();
+                continue;
+            }
+            if surface.kind == SurfaceKind::Video && !surface.item.as_os_str().is_empty() {
+                let item = surface.item.clone();
+                let at = surface
+                    .video
+                    .as_ref()
+                    .map(|video| video.frame_ms())
+                    .filter(|at| *at > 0.0)
+                    .unwrap_or(surface.position_ms);
+                match surface.prepare_saver(&item, at) {
+                    Ok(()) => {
+                        if let Some(count) = prepared.as_mut() {
+                            *count += 1;
+                        }
+                    }
+                    Err(error) => {
+                        prepared = None;
+                        self.video_error = error;
+                    }
+                }
+            }
+        }
+        debug(
+            log,
+            &format!(
+                "SAVER prepare cycle={} prepared={} focus={}",
+                self.cycles,
+                prepared.unwrap_or(-1),
+                self.focus_before
+            ),
+        );
+        self.saver_pending = prepared.unwrap_or(0) > 0;
+        self.saver_pending_since = Instant::now();
+    }
+
+    /// Takes the saver surface down on the first input. The desktop and the
+    /// pointer are back on this message; the wallpaper keeps its frame and only
+    /// the pace settles.
+    fn end_saver(&mut self, log: &mut Option<std::fs::File>) {
+        let mut reached = 0.0;
+        for surface in &mut self.surfaces {
+            if let Some(at) = surface.conceal_saver() {
+                reached = at;
+            }
+            surface.pace = Some(Pace::Play);
+            surface.throttle.ease_to(0.0);
             surface.throttle.prime();
         }
-        self.raised_at = Instant::now();
+        self.saver_pending = false;
+        self.place_all();
+        let after = desktop::foreground_note();
         debug(
-            log_file,
-            if self.saver {
-                "LAYER fullscreen"
-            } else {
-                "LAYER desktop"
-            },
+            log,
+            &format!(
+                "SAVER hide cycle={} saver_ms={reached:.1} focus_before={} focus_after={}",
+                self.cycles, self.focus_before, after
+            ),
         );
     }
 
     fn place_all(&mut self) {
         for surface in &mut self.surfaces {
-            surface.place(self.saver, self.worker, self.visible);
+            surface.place(self.worker, self.visible);
             // A swap chain keeps the picture it had when the window was
             // restacked; repaint so the saver does not start on stale pixels.
             if let Some(video) = &mut surface.video {
@@ -874,6 +1062,7 @@ impl Host {
         CURSOR_HIDDEN.store(!show, Ordering::Relaxed);
         for surface in &self.surfaces {
             desktop::hide_cursor_on(surface.hwnd, !show && self.saver);
+            desktop::hide_cursor_on(surface.saver, !show && self.saver);
         }
     }
 
@@ -977,52 +1166,14 @@ impl Host {
                     self.place_all();
                 }
                 Command::Place(layer) => {
+                    let entering = layer == Layer::Fullscreen && !self.saver;
+                    let leaving = layer != Layer::Fullscreen && self.saver;
                     self.saver = layer == Layer::Fullscreen;
-                    // Paint the frame that is already decoded before the
-                    // surface changes parent. A window that is shown with an
-                    // empty swap chain flashes its bare surface for a frame,
-                    // which read as a flicker at the start of the saver.
-                    for surface in &mut self.surfaces {
-                        surface.step_probe = None;
-                        let Some(video) = &mut surface.video else {
-                            continue;
-                        };
-                        video.pause();
-                        let stepped = video.step(1);
-                        if !stepped {
-                            video.redraw();
-                        }
-                        surface.pace = Some(Pace::Still);
-                        if !stepped {
-                            surface.throttle.set_step_ok(false);
-                            debug(
-                                log,
-                                "STEP refused by the sink; using the duty-cycle fallback",
-                            );
-                        } else if !surface.throttle.step_ok() {
-                            surface.throttle.set_step_ok(true);
-                            debug(log, "STEP accepted again; using frame stepping");
-                        }
+                    if entering {
+                        self.begin_saver(log);
+                    } else if leaving {
+                        self.end_saver(log);
                     }
-                    // The layer is already on screen when the picture starts
-                    // settling: from still after the saver appears, to still
-                    // after it disappears. A live wallpaper has nothing to
-                    // settle: the saver disappears and the clip keeps running.
-                    for surface in &mut self.surfaces {
-                        if self.saver {
-                            surface.throttle.ease_to(1.0);
-                        } else {
-                            surface.throttle.ease_to(0.0);
-                        }
-                    }
-                    // The move happens now. The reparent keeps the swap
-                    // chain's last picture, and one frame was just painted, so
-                    // there is nothing to hide behind a fade: the desktop and
-                    // the pointer come back on the very same message.
-                    for surface in &mut self.surfaces {
-                        surface.throttle.prime();
-                    }
-                    self.apply_place(log);
                 }
                 Command::Cursor(show) => self.set_cursor(show),
                 Command::Still { base, over } => {
@@ -1052,6 +1203,11 @@ impl Host {
                     for surface in &mut self.surfaces {
                         if let Some(still) = &mut surface.still {
                             still.render(weight);
+                        }
+                        if surface.saver_shown {
+                            if let Some(still) = &mut surface.saver_still {
+                                still.render(weight);
+                            }
                         }
                         surface.still_weight = weight;
                     }
@@ -1258,7 +1414,7 @@ impl Host {
             return None;
         }
 
-        if !self.saver && self.worker.0 != 0 {
+        if self.worker.0 != 0 {
             let detached = self
                 .surfaces
                 .iter()
@@ -1278,6 +1434,9 @@ impl Host {
         for surface in &mut self.surfaces {
             surface.video = None;
             surface.still = None;
+            surface.saver_video = None;
+            surface.saver_still = None;
+            desktop::destroy(surface.saver);
             desktop::destroy(surface.hwnd);
         }
         self.surfaces.clear();
@@ -1287,9 +1446,7 @@ impl Host {
                 self.surfaces.push(surface);
             }
         }
-        self.worker = if self.saver {
-            HWND(0)
-        } else {
+        self.worker = {
             let (worker, _) = desktop::request_worker();
             if worker.0 != 0 {
                 worker
@@ -1310,6 +1467,9 @@ impl Host {
             self.awaiting = Some(0);
         }
         self.place_all();
+        if self.saver {
+            self.begin_saver(&mut None);
+        }
     }
 
     fn saver_requested(&self) -> bool {
@@ -1341,6 +1501,9 @@ impl Host {
         for surface in &mut self.surfaces {
             surface.video = None;
             surface.still = None;
+            surface.saver_video = None;
+            surface.saver_still = None;
+            desktop::destroy(surface.saver);
             desktop::destroy(surface.hwnd);
         }
         self.surfaces.clear();

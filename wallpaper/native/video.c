@@ -291,8 +291,11 @@ int video_open(Video *v, int slot, const char *path, int align,
     snprintf(uri, sizeof uri, "%s", path);
   } else {
     char absolute[2048];
-    if (!GetFullPathNameA(path, sizeof absolute, absolute, NULL))
-      snprintf(absolute, sizeof absolute, "%s", path);
+    /* A long-path prefix (\?\) is not valid inside a file:// URI. */
+    const char *clean = path;
+    if (!strncmp(clean, "\\?\\", 4)) clean += 4;
+    if (!GetFullPathNameA(clean, sizeof absolute, absolute, NULL))
+      snprintf(absolute, sizeof absolute, "%s", clean);
     snprintf(uri, sizeof uri, "file:///%s", absolute);
     for (char *c = uri + 8; *c; c++)
       if (*c == '\\') *c = '/';
