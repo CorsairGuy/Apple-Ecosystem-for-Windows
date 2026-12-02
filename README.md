@@ -137,25 +137,27 @@ install.cmd -NoLaunch  # установить и не запускать
 
 ### Сертификат Apple и GStreamer
 
-GStreamer проверяет сертификаты через glib-networking, а в системном хранилище
-этой машины нет корневого сертификата Apple (`Apple Root CA`), поэтому https
-с `sylvan.apple.com` отклоняется ещё до первого байта. Обход встроен в оба
-плеера: на сигнале `source-setup` источникам GStreamer ставится
-`ssl-strict=false`. Соединение остаётся зашифрованным, снимается только
-проверка цепочки; каталог при этом всё равно разбирается с проверкой
-издателя. Оболочка `ssl-ca-file` с корнем Apple не помогает: gnutls в MSYS2
-игнорирует этот путь и читает свой `ca-bundle.crt`. Если нужна полная
-проверка, добавьте Apple Root CA в хранилище пользователя (`certutil -user
--addstore Root AppleIncRootCertificate.cer`) или в `ca-bundle.crt` MSYS2 и
-уберите `ssl-strict=false`.
+В системном хранилище этой машины нет корневого сертификата Apple
+(`Apple Root CA`), поэтому https с `sylvan.apple.com` не проверить обычным
+путём. Приложение пишет рядом с состоянием бандл `gst-ca.pem`: публичные корни
+GStreamer плюс корень Apple и промежуточный `Apple Server Authentication CA`,
+и передаёт его через `APPLE_GST_CA_FILE`. На сигнале `source-setup` источник
+получает `ssl-ca-file` и `ssl-strict=true`; без бандла остаётся строгий режим
+GStreamer, а не отключение проверки. Загрузка клипов идёт через WinHTTP: там
+подпись листа проверяется по закреплённому промежуточному CA Apple, сроки
+действия обоих сертификатов тоже, и только для хостов `*.apple.com`. Редирект
+не выполняется молча — он возвращается вызывающему с адресом, чтобы поток с
+непроверенного хоста не считался доверенным.
 
 ## Как связаны хост и ядро
 
 * Хост отдаёт ядру `HostState`: простой (`GetLastInputInfo`), полный экран по
   правилу 98%, локальные минуты, PTS и длительность текущего кадра.
-* Ядро возвращает очередь `Command`: `Open`, `Seek`, `Play`, `Pause`, `Rate`,
+* Ядро возвращает очередь `Command`: `Open`, `Seek`, `Play`, `Pause`,
   `Alpha`, `Crossfade`, `Show/Hide`, `Place`, `Cursor`, `Still`,
-  `StillWeight`, `SaveStore`, `Shutdown`.
+  `StillWeight`, `SaveStore`, `Shutdown`. Скорости воспроизведения в протоколе
+  нет: замедление строит хост, продвигая по одному декодированному кадру с
+  интервалом из частоты самого ролика.
 * Хост возвращает события: `Opened`, `FirstFrame`, `Eos`, `Failed`,
   `Suspend/Resume`, `SessionLocked/Unlocked`, `Displays`, `Input`.
 * `WM_POWERBROADCAST`, `WM_WTSSESSION_CHANGE` и `WTSRegisterSessionNotification`

@@ -148,6 +148,15 @@ pub fn locate(path: &std::path::Path) -> std::path::PathBuf {
     }
 }
 
+/// Why the last attempt at a clip failed, if it did.
+pub fn failure(url: &str) -> Option<String> {
+    let key = key_for(url);
+    let state = store().lock().expect("store lock");
+    let clip = state.clips.get(&key)?;
+    let finished = clip.finished.lock().expect("clip lock");
+    finished.1.clone()
+}
+
 /// Downloads a clip that is expected to play later.
 pub fn prefetch(url: &str) {
     if url.starts_with("http://") || url.starts_with("https://") {
@@ -158,12 +167,13 @@ pub fn prefetch(url: &str) {
 fn download(clip: Arc<Clip>, url: String) {
     let mut body = Vec::new();
     let result = (|| -> Result<(), String> {
-        let source = if url.starts_with("https://sylvan.apple.com/") {
-            url.replacen("https://", "http://", 1)
-        } else {
-            url.clone()
-        };
-        let stream = devices::Stream::open(&source)?;
+        // The address is used exactly as the catalog gave it. Rewriting an
+        // Apple https clip to http used to hand the decoder whatever a proxy
+        // answered for the plain-text URL (a 503 with an empty body), which
+        // opened as "not a video". TLS is verified by the WinHTTP layer, with
+        // Apple's CA pinned for Apple hosts.
+        let stream = devices::Stream::open(&url)?;
+        let expected = stream.total();
         let mut buffer = vec![0u8; 1 << 20];
         loop {
             let read = stream.read(&mut buffer)?;
@@ -171,6 +181,21 @@ fn download(clip: Arc<Clip>, url: String) {
                 break;
             }
             body.extend_from_slice(&buffer[..read]);
+        }
+        // An empty or short body used to count as a finished download: the
+        // loopback then served a few zero bytes and GStreamer reported "can't
+        // typefind stream", which read as "the CDN is not a video". A body
+        // that does not match the announced length is a failed transfer.
+        if body.is_empty() {
+            return Err(format!(
+                "empty body (content-length {expected:.0}); the proxy answered without the clip"
+            ));
+        }
+        if expected > 0.0 && (body.len() as f64) < expected {
+            return Err(format!(
+                "truncated: {} of {expected:.0} bytes",
+                body.len()
+            ));
         }
         Ok(())
     })();

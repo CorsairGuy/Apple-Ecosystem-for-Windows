@@ -20,6 +20,13 @@ typedef struct {
   GMutex lock;
   double last_frame_ms;
   double duration_ms;
+  /* Frames per second of the decoded stream, taken from the demuxer caps and
+   * checked against the PTS gaps. The saver's slow motion steps whole frames,
+   * so a 240 fps clip must step eight times more often than a 30 fps one;
+   * a fixed rate would make the ease run at the wrong speed. */
+  double fps;
+  double min_gap_ms;
+  unsigned long long frames;
   int eos;
   int generation;
   int slot;
@@ -44,8 +51,18 @@ static GstPadProbeReturn on_queue_pad(GstPad *pad, GstPadProbeInfo *info,
   if (info->type & GST_PAD_PROBE_TYPE_BUFFER) {
     GstBuffer *buffer = GST_PAD_PROBE_INFO_BUFFER(info);
     if (buffer && GST_BUFFER_PTS_IS_VALID(buffer)) {
+      double pts = (double)GST_BUFFER_PTS(buffer) / GST_MSECOND;
       g_mutex_lock(&slot->lock);
-      slot->last_frame_ms = (double)GST_BUFFER_PTS(buffer) / GST_MSECOND;
+      if (slot->last_frame_ms > 0.0 && pts > slot->last_frame_ms) {
+        double gap = pts - slot->last_frame_ms;
+        /* The shortest distance between two pictures is the frame duration;
+         * longer gaps are cuts, dropped frames or the start of a segment. */
+        if (gap > 0.05 && gap < 200.0 &&
+            (slot->min_gap_ms <= 0.0 || gap < slot->min_gap_ms))
+          slot->min_gap_ms = gap;
+      }
+      slot->last_frame_ms = pts;
+      slot->frames++;
       g_mutex_unlock(&slot->lock);
     }
   } else if (info->type & GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM) {
@@ -87,12 +104,14 @@ static void trust_apple_cdn(GstElement *bin, GstElement *source,
   if (!g_object_class_find_property(klass, "ssl-ca-file")) return;
   const char *ca = g_getenv("APPLE_GST_CA_FILE");
   if (ca && *ca) {
+    /* The bundle carries Apple's chain plus the public roots, so the clip is
+     * verified against a known anchor instead of a switched-off check. */
     g_object_set(source, "ssl-ca-file", ca, "ssl-use-system-ca-file", FALSE,
                  "ssl-strict", TRUE, NULL);
   } else {
-    /* No bundle (a bare build outside the app): keep the connection encrypted
-     * even though the chain cannot be anchored. */
-    g_object_set(source, "ssl-strict", FALSE, NULL);
+    /* Without the bundle the source keeps GStreamer's strict default: a clip
+     * that cannot be verified fails loudly instead of being accepted. */
+    g_object_set(source, "ssl-strict", TRUE, NULL);
   }
 }
 
@@ -103,6 +122,15 @@ static void on_pad_added(GstElement *source, GstPad *pad, gpointer data) {
   const GstStructure *structure = caps ? gst_caps_get_structure(caps, 0) : NULL;
   const char *name = structure ? gst_structure_get_name(structure) : "";
   int video = g_str_has_prefix(name, "video/");
+  if (video && structure) {
+    gint num = 0, den = 1;
+    if (gst_structure_get_fraction(structure, "framerate", &num, &den) &&
+        num > 0 && den > 0) {
+      g_mutex_lock(&slot->lock);
+      slot->fps = (double)num / (double)den;
+      g_mutex_unlock(&slot->lock);
+    }
+  }
   if (caps) gst_caps_unref(caps);
   if (!video) return;
   GstPad *sinkpad = gst_element_get_static_pad(slot->queue, "sink");
@@ -229,6 +257,8 @@ static void release_slot(Slot *slot) {
   slot->duration_ms = 0.0;
   g_mutex_lock(&slot->lock);
   slot->last_frame_ms = 0.0;
+  slot->min_gap_ms = 0.0;
+  slot->frames = 0;
   slot->eos = 0;
   g_mutex_unlock(&slot->lock);
 }
@@ -387,10 +417,12 @@ int video_set_rate(Video *v, double rate) {
 int video_step(Video *v, int frames) {
   if (!v || !v->pipeline) return 0;
   if (frames <= 0) frames = 1;
-  if (GST_STATE(v->pipeline) != GST_STATE_PAUSED &&
-      gst_element_set_state(v->pipeline, GST_STATE_PAUSED) ==
-          GST_STATE_CHANGE_FAILURE)
-    return 0;
+  if (GST_STATE(v->pipeline) != GST_STATE_PAUSED) {
+    if (gst_element_set_state(v->pipeline, GST_STATE_PAUSED) ==
+        GST_STATE_CHANGE_FAILURE)
+      return 0;
+    if (GST_STATE(v->pipeline) != GST_STATE_PAUSED) return 0;
+  }
   return gst_element_send_event(
              v->pipeline,
              gst_event_new_step(GST_FORMAT_BUFFERS, (guint)frames, 1.0, TRUE,
@@ -500,6 +532,30 @@ int video_pump(Video *v) {
   return eos;
 }
 
+/* Declared frame rate of a decoded stream, with the PTS spacing as the
+ * fallback when the container does not name one. */
+double video_slot_fps(const Video *v, int slot) {
+  if (!v || slot < 0 || slot >= VIDEO_SLOTS) return 0.0;
+  Slot *s = (Slot *)&v->slots[slot];
+  g_mutex_lock(&s->lock);
+  double fps = s->fps;
+  double gap = s->min_gap_ms;
+  g_mutex_unlock(&s->lock);
+  if (fps > 0.0) return fps;
+  if (gap > 0.0) return 1000.0 / gap;
+  return 0.0;
+}
+
+/* Pictures this slot has produced since it was opened. */
+unsigned long long video_slot_presented(const Video *v, int slot) {
+  if (!v || slot < 0 || slot >= VIDEO_SLOTS) return 0;
+  Slot *s = (Slot *)&v->slots[slot];
+  g_mutex_lock(&s->lock);
+  unsigned long long frames = s->frames;
+  g_mutex_unlock(&s->lock);
+  return frames;
+}
+
 void video_stats(const Video *v, char *out, int cap) {
   if (!out || cap <= 0) return;
   out[0] = '\0';
@@ -514,15 +570,17 @@ void video_stats(const Video *v, char *out, int cap) {
   gboolean duration_ok =
       v->pipeline &&
       gst_element_query_duration(v->pipeline, GST_FORMAT_TIME, &duration);
+  double fps = video_slot_fps(v, active);
+  unsigned long long frames = video_slot_presented(v, active);
   snprintf(out, cap,
            "active=%d probe=%.1f query=%d pos=%.1f duration_ok=%d duration="
-           "%.1f state=%d pad=%p",
+           "%.1f state=%d pad=%p fps=%.2f frames=%llu",
            active, probe, query_ok ? 1 : 0,
            position > 0 ? (double)position / GST_MSECOND : -1.0,
            duration_ok ? 1 : 0,
            duration > 0 ? (double)duration / GST_MSECOND : -1.0,
            v->pipeline ? (int)GST_STATE(v->pipeline) : -1,
-           (void *)v->slots[active].probe_pad);
+           (void *)v->slots[active].probe_pad, fps, frames);
 }
 
 const char *video_error(Video *v) { return v ? v->error : ""; }

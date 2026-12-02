@@ -84,7 +84,6 @@ static int is_apple_host(const wchar_t *host) {
   const wchar_t *tail = host + length;
   if (length >= 10 && !_wcsicmp(tail - 10, L".apple.com")) return 1;
   if (length == 10 && !_wcsicmp(host, L"apple.com")) return 1;
-  if (length >= 14 && !_wcsicmp(tail - 14, L".apple.com.edgekey")) return 1;
   return 0;
 }
 
@@ -221,6 +220,12 @@ static int open_request(const wchar_t *url, int allow_apple_ca,
     close_handles(out);
     return 0;
   }
+  /* A redirect is surfaced instead of followed: WinHTTP would otherwise move
+   * to a host that was never checked against Apple's pinned CA, and the caller
+   * would see an opaque protocol error instead of the response. */
+  DWORD redirect = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+  WinHttpSetOption(out->request, WINHTTP_OPTION_REDIRECT_POLICY, &redirect,
+                   sizeof redirect);
   if (allow_apple_ca && secure && is_apple_host(host)) {
     DWORD security = SECURITY_FLAG_IGNORE_UNKNOWN_CA;
     WinHttpSetOption(out->request, WINHTTP_OPTION_SECURITY_FLAGS, &security,
@@ -243,7 +248,16 @@ static int open_request(const wchar_t *url, int allow_apple_ca,
                       WINHTTP_HEADER_NAME_BY_INDEX, &status, &size,
                       WINHTTP_NO_HEADER_INDEX);
   if (status != 200) {
-    snprintf(error, error_cap, "HTTP %lu", (unsigned long)status);
+    wchar_t location[1024] = {0};
+    DWORD location_size = sizeof location - sizeof(wchar_t);
+    if (status >= 300 && status < 400 &&
+        WinHttpQueryHeaders(out->request, WINHTTP_QUERY_LOCATION,
+                            WINHTTP_HEADER_NAME_BY_INDEX, location,
+                            &location_size, WINHTTP_NO_HEADER_INDEX))
+      snprintf(error, error_cap, "HTTP %lu redirect to %ls",
+               (unsigned long)status, location);
+    else
+      snprintf(error, error_cap, "HTTP %lu", (unsigned long)status);
     close_handles(out);
     return 0;
   }

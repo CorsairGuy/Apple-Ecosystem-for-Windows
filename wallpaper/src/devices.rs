@@ -5,7 +5,7 @@
 //! compositor and the WinHTTP transfer; no engine state or scenario lives
 //! there. Everything above them is Rust and the shared core.
 
-use std::ffi::{c_char, c_double, c_int, c_void, CStr, CString};
+use std::ffi::{c_char, c_double, c_int, c_ulonglong, c_void, CStr, CString};
 use std::path::{Path, PathBuf};
 use std::ptr;
 
@@ -47,6 +47,8 @@ extern "C" {
     pub fn video_frame_ms(video: *const VideoOpaque) -> c_double;
     pub fn video_duration_ms(video: *const VideoOpaque) -> c_double;
     pub fn video_slot_frame_ms(video: *const VideoOpaque, slot: c_int) -> c_double;
+    pub fn video_slot_fps(video: *const VideoOpaque, slot: c_int) -> c_double;
+    pub fn video_slot_presented(video: *const VideoOpaque, slot: c_int) -> c_ulonglong;
     pub fn video_set_active(video: *mut VideoOpaque, slot: c_int);
     pub fn video_pump(video: *mut VideoOpaque) -> c_int;
     pub fn video_clear_eos(video: *mut VideoOpaque);
@@ -207,6 +209,16 @@ impl Video {
 
     pub fn frame_ms(&self) -> f64 {
         unsafe { video_frame_ms(self.raw) }
+    }
+
+    /// Frame rate of a decoded slot; 0 while the stream has not reported one.
+    pub fn slot_fps(&self, slot: u8) -> f64 {
+        unsafe { video_slot_fps(self.raw, slot as c_int) }
+    }
+
+    /// Pictures this slot has produced, for cadence diagnostics.
+    pub fn slot_presented(&self, slot: u8) -> u64 {
+        unsafe { video_slot_presented(self.raw, slot as c_int) as u64 }
     }
 
     /// Repaints the last frame after the window was moved, restacked or

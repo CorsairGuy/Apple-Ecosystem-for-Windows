@@ -64,6 +64,12 @@ void video_clear_eos(Video *v);
  * expose instead of leaving a stale or torn picture on screen. */
 void video_redraw(Video *v);
 
+/* Declared frame rate of a decoded stream (0 when unknown yet) and how many
+ * pictures the slot has produced. The saver steps whole frames, so its cadence
+ * has to follow the clip's own rate. */
+double video_slot_fps(const Video *v, int slot);
+unsigned long long video_slot_presented(const Video *v, int slot);
+
 /* One diagnostic line: what the pipeline clock, the queue probe and the
  * element state report right now. */
 void video_stats(const Video *v, char *out, int cap);

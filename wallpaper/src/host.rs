@@ -14,7 +14,6 @@ use std::time::{Duration, Instant};
 
 use wallpaper_core::control::ControlCommand;
 use wallpaper_core::engine::{Command, Engine, EngineConfig, Event, HostState, Layer, SAVER_EASE_MS};
-use wallpaper_core::session::Mode;
 use wallpaper_core::monitor::MonitorRect;
 use wallpaper_core::status::EngineStatus;
 
@@ -254,8 +253,9 @@ struct Ease {
     step_ok: bool,
 }
 
-/// Decoded frames per second of the clips, used to space single-frame steps.
-const STEP_FPS: f64 = 30.0;
+/// Used to space single-frame steps only until the stream reports its own
+/// rate: a 240 fps clip steps eight times more often than a 30 fps one.
+const DEFAULT_STEP_FPS: f64 = 30.0;
 
 impl Ease {
     fn new() -> Ease {
@@ -321,7 +321,7 @@ impl Ease {
     /// The action for this moment. Full speed plays the pipeline; slower
     /// speeds pause it and step one frame per interval, so the picture moves
     /// evenly instead of in duty-cycle bursts.
-    fn step(&mut self, now: Instant) -> Pace {
+    fn step(&mut self, now: Instant, fps: f64) -> Pace {
         if let Some((start, from)) = self.ease {
             let t = (now.saturating_duration_since(start).as_secs_f64() * 1000.0
                 / SAVER_EASE_MS)
@@ -356,7 +356,8 @@ impl Ease {
         if rate <= 0.01 {
             return Pace::Still;
         }
-        let interval = 1000.0 / (STEP_FPS * rate);
+        let fps = if fps > 1.0 { fps } else { DEFAULT_STEP_FPS };
+        let interval = 1000.0 / (fps * rate);
         let elapsed = now.saturating_duration_since(self.cycle_start).as_secs_f64() * 1000.0;
         if elapsed >= interval {
             self.cycle_start = now;
@@ -364,6 +365,49 @@ impl Ease {
         } else {
             Pace::Still
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A 240 fps clip must be stepped eight times more often than a 30 fps one
+    /// for the same eased speed; the old fixed 30 fps cadence ran the ease
+    /// eight times too slowly on Apple's high-frame-rate clips.
+    fn advance_within(fps: f64, after_ms: u64) -> bool {
+        let mut ease = Ease::new();
+        ease.rate = 0.5;
+        ease.target = 0.5;
+        ease.ease = None;
+        ease.step_ok = true;
+        let start = Instant::now();
+        ease.cycle_start = start;
+        matches!(
+            ease.step(start + Duration::from_micros(after_ms * 1000), fps),
+            Pace::Advance
+        )
+    }
+
+    #[test]
+    fn a_240fps_clip_steps_on_its_own_frame_interval() {
+        // Half speed at 240 fps: one step every 8.33 ms.
+        assert!(advance_within(240.0, 9));
+        assert!(!advance_within(240.0, 4));
+        // Half speed at 30 fps: one step every 66.7 ms.
+        assert!(advance_within(30.0, 67));
+        assert!(!advance_within(30.0, 9));
+    }
+
+    /// Full speed always plays the pipeline; a settled ramp holds the frame.
+    #[test]
+    fn full_speed_plays_and_a_finished_ramp_holds() {
+        let mut ease = Ease::new();
+        let now = Instant::now();
+        ease.cycle_start = now;
+        assert!(matches!(ease.step(now, 240.0), Pace::Play));
+        ease.hold();
+        assert!(matches!(ease.step(now, 240.0), Pace::Still));
     }
 }
 
@@ -384,15 +428,8 @@ struct Surface {
     play: bool,
     looping: bool,
     alpha: [f64; 2],
-    /// Dimming used by a layer change: the picture fades to black before the
-    /// window moves between the desktop and the saver layer, and back in after
-    /// it has moved. The reparent then happens while the screen is black, so
-    /// no empty or stale frame is ever visible.
-    fade: f64,
-    fade_target: f64,
-    /// The layer the window is physically in, as opposed to the layer the core
-    /// asked for: they differ while the fade is running.
-    placed_saver: bool,
+    /// Frame rate of the clip on this surface, read from the stream.
+    fps: f64,
     still_pair: Option<(PathBuf, PathBuf)>,
     still_weight: f64,
 }
@@ -419,21 +456,18 @@ impl Surface {
             play: false,
             looping: true,
             alpha: [1.0, 0.0],
-            fade: 1.0,
-            fade_target: 1.0,
-            placed_saver: false,
+            fps: 0.0,
             still_pair: None,
             still_weight: 0.0,
         }
     }
 
-    /// Applies the core's crossfade weights on top of the layer fade.
+    /// Applies the core's crossfade weights.
     fn push_alpha(&mut self) {
-        let fade = self.fade;
         let weights = self.alpha;
         if let Some(video) = &mut self.video {
             for slot in 0..2 {
-                video.set_alpha(slot as u8, weights[slot] * fade);
+                video.set_alpha(slot as u8, weights[slot]);
             }
         }
     }
@@ -555,11 +589,6 @@ struct Host {
     surfaces: Vec<Surface>,
     visible: bool,
     saver: bool,
-    /// Live wallpaper: the clip keeps running on the desktop after the saver.
-    live: bool,
-    /// While set, the core's saver settle pause is skipped, so a live
-    /// wallpaper never stops for the freeze the core performs on the way out.
-    linger_until: Option<Instant>,
     cursor_hidden: bool,
     pending: Option<Pending>,
     awaiting: Option<u8>,
@@ -571,10 +600,11 @@ struct Host {
     saver_active: HANDLE,
     host_ready: HANDLE,
     since_maintain: Instant,
-    /// When the last fade/pace tick ran, for the layer fade step.
+    /// When the last pace tick ran.
     last_tick: Instant,
-    /// A layer change waits for the fade to black before the window moves.
-    pending_place: bool,
+    /// Last download failure already reported, so a broken clip is not logged
+    /// on every retry.
+    last_download_log: String,
     /// Keeps the saver above windows that are themselves topmost.
     raised_at: Instant,
 }
@@ -644,8 +674,6 @@ impl Host {
             surfaces,
             visible: !deferred && !config.item.is_empty(),
             saver: false,
-            live: config.mode == Mode::Live,
-            linger_until: None,
             cursor_hidden: false,
             pending: None,
             awaiting: None,
@@ -658,7 +686,7 @@ impl Host {
             host_ready,
             since_maintain: Instant::now(),
             last_tick: Instant::now(),
-            pending_place: false,
+            last_download_log: String::new(),
             raised_at: Instant::now(),
         };
         host.place_all();
@@ -693,37 +721,7 @@ impl Host {
     /// single-frame advance.
     fn throttle_tick(&mut self, log_file: &mut Option<std::fs::File>) {
         let now = Instant::now();
-        let dt = now
-            .saturating_duration_since(self.last_tick)
-            .as_secs_f64()
-            .min(0.1);
         self.last_tick = now;
-        // The layer change is a dissolve: the picture goes to black, the window
-        // moves while nothing is visible, then the picture comes back.
-        const FADE_SECONDS: f64 = 0.30;
-        for surface in &mut self.surfaces {
-            if (surface.fade - surface.fade_target).abs() > 0.001 {
-                let step = dt / FADE_SECONDS;
-                // Never fully zero: a compositor with nothing to mix stops
-                // producing frames and the next Open would wait for a picture
-                // that never comes. Four percent is visually black.
-                const FADE_FLOOR: f64 = 0.04;
-                surface.fade = if surface.fade_target > surface.fade {
-                    (surface.fade + step).min(1.0)
-                } else {
-                    (surface.fade - step).max(FADE_FLOOR)
-                };
-                surface.push_alpha();
-            }
-        }
-        if self.pending_place
-            && self
-                .surfaces
-                .iter()
-                .all(|surface| surface.fade <= 0.041)
-        {
-            self.settle_place(log_file);
-        }
         // A saver has to stay above everything, including windows that are
         // topmost themselves and windows opened after it appeared.
         if self.saver && self.raised_at.elapsed() > Duration::from_millis(1_000) {
@@ -733,7 +731,13 @@ impl Host {
             }
         }
         for surface in &mut self.surfaces {
-            let pace = surface.throttle.step(now);
+            if let Some(video) = &surface.video {
+                let fps = video.slot_fps(0);
+                if fps > 1.0 {
+                    surface.fps = fps;
+                }
+            }
+            let pace = surface.throttle.step(now, surface.fps);
             let Some(video) = &mut surface.video else {
                 continue;
             };
@@ -806,10 +810,10 @@ impl Host {
         }
     }
 
-    /// Moves the windows to the layer the core asked for. Called once the
-    /// picture has faded to black, so the reparent is never seen.
-    fn settle_place(&mut self, log_file: &mut Option<std::fs::File>) {
-        self.pending_place = false;
+    /// Moves the windows to the layer the core asked for, at once. The desktop
+    /// layer is returned before the picture settles, so the desktop and the
+    /// pointer are never held behind a fade.
+    fn apply_place(&mut self, log_file: &mut Option<std::fs::File>) {
         if !self.saver {
             let (worker, _) = desktop::request_worker();
             self.worker = if worker.0 != 0 {
@@ -817,14 +821,9 @@ impl Host {
             } else {
                 desktop::fallback_worker()
             };
-            if self.live {
-                self.linger_until = Some(Instant::now() + Duration::from_millis(3_000));
-            }
         }
         self.place_all();
         for surface in &mut self.surfaces {
-            surface.placed_saver = self.saver;
-            surface.fade_target = 1.0;
             surface.throttle.prime();
         }
         self.raised_at = Instant::now();
@@ -895,7 +894,7 @@ impl Host {
                     play,
                     looping,
                 } => {
-                    if self.still_downloading(&path) {
+                    if self.still_downloading(&path, log) {
                         self.pending = Some(Pending::Open {
                             path,
                             position_ms,
@@ -907,7 +906,7 @@ impl Host {
                     }
                 }
                 Command::Crossfade { path, slot, .. } => {
-                    if self.still_downloading(&path) {
+                    if self.still_downloading(&path, log) {
                         self.pending = Some(Pending::Crossfade { path, slot });
                     } else {
                         self.crossfade_clip(path, slot);
@@ -952,16 +951,6 @@ impl Host {
                     }
                 }
                 Command::Pause => {
-                    if self.live && self.linger_until.is_some_and(|until| Instant::now() < until)
-                    {
-                        // The core freezes the picture for the hand-off even
-                        // when the wallpaper is live; there the saver should
-                        // just disappear and the clip keep playing. Only the
-                        // first pause of the hand-off is dropped, so a later
-                        // fullscreen pause still reaches the pipeline.
-                        self.linger_until = None;
-                        continue;
-                    }
                     for surface in &mut self.surfaces {
                         if let Some(video) = &mut surface.video {
                             video.pause();
@@ -989,9 +978,6 @@ impl Host {
                 }
                 Command::Place(layer) => {
                     self.saver = layer == Layer::Fullscreen;
-                    if self.saver {
-                        self.linger_until = None;
-                    }
                     // Paint the frame that is already decoded before the
                     // surface changes parent. A window that is shown with an
                     // empty swap chain flashes its bare surface for a frame,
@@ -1003,6 +989,9 @@ impl Host {
                         };
                         video.pause();
                         let stepped = video.step(1);
+                        if !stepped {
+                            video.redraw();
+                        }
                         surface.pace = Some(Pace::Still);
                         if !stepped {
                             surface.throttle.set_step_ok(false);
@@ -1022,29 +1011,18 @@ impl Host {
                     for surface in &mut self.surfaces {
                         if self.saver {
                             surface.throttle.ease_to(1.0);
-                        } else if self.live {
-                            surface.throttle.play();
                         } else {
                             surface.throttle.ease_to(0.0);
                         }
                     }
-                    // The move itself waits for the picture to fade to black:
-                    // a visible window reparented between the desktop and the
-                    // fullscreen layer paints at least one frame from the wrong
-                    // layer, which is the flicker the saver used to show. A
-                    // Place for the layer the window is already in changes
-                    // nothing and must not black out the screen.
-                    let same_layer = self
-                        .surfaces
-                        .iter()
-                        .all(|surface| surface.placed_saver == self.saver);
+                    // The move happens now. The reparent keeps the swap
+                    // chain's last picture, and one frame was just painted, so
+                    // there is nothing to hide behind a fade: the desktop and
+                    // the pointer come back on the very same message.
                     for surface in &mut self.surfaces {
                         surface.throttle.prime();
-                        if !same_layer {
-                            surface.fade_target = 0.0;
-                        }
                     }
-                    self.pending_place = !same_layer;
+                    self.apply_place(log);
                 }
                 Command::Cursor(show) => self.set_cursor(show),
                 Command::Still { base, over } => {
@@ -1091,13 +1069,26 @@ impl Host {
     }
 
     /// Whether the clip has to be downloaded before the decoder may open it.
-    fn still_downloading(&self, path: &std::path::Path) -> bool {
+    fn still_downloading(&mut self, path: &std::path::Path, log: &mut Option<std::fs::File>) -> bool {
         if !crate::memory::is_remote(path) {
             return false;
         }
         let url = path.to_string_lossy().to_string();
         crate::memory::prefetch(&url);
-        crate::memory::state(&url) == crate::memory::Load::Downloading
+        match crate::memory::state(&url) {
+            crate::memory::Load::Downloading => true,
+            crate::memory::Load::Ready => false,
+            crate::memory::Load::Failed => {
+                // The decoder would only report "not a video" for the loopback
+                // endpoint; the transfer's own reason is what explains it.
+                if self.last_download_log != url {
+                    self.last_download_log = url.clone();
+                    let reason = crate::memory::failure(&url).unwrap_or_default();
+                    note(log, &format!("DOWNLOAD failed {url}: {reason}"));
+                }
+                false
+            }
+        }
     }
 
     /// Opens a clip on every surface: a catalog address comes from memory
