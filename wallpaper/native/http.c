@@ -20,6 +20,10 @@ static char g_cert_issuer[256];
 
 const char *http_last_cert_issuer(void) { return g_cert_issuer; }
 
+static char g_route[256] = {0};
+
+const char *http_last_route(void) { return g_route; }
+
 /* The browser's proxy, not WinHTTP's: a filtered network often reaches Apple's
  * CDN only that way, and WinHTTP's own configuration is normally empty. Reads
  * HKCU Internet Settings, picks the http(s) entry of "http=a;https=b" and drops
@@ -166,6 +170,8 @@ static void split_url(const wchar_t *url, wchar_t *host, int host_cap,
   *port = parts.nPort;
 }
 
+
+
 typedef struct {
   HINTERNET session;
   HINTERNET connection;
@@ -179,11 +185,74 @@ static void close_handles(http_handles *h) {
   h->request = h->connection = h->session = NULL;
 }
 
-/* Opens a request. When the first attempt fails on the certificate chain and
- * the host is Apple's, retries with unknown CA ignored and then requires the
- * issuer to be Apple; anything else still fails. */
+static int open_with_proxy(const wchar_t *url, const wchar_t *proxy,
+                           int allow_apple_ca, http_handles *out,
+                           char *error, int error_cap);
+
+/* Tries the routes in order and keeps the reason of each failure, so a blocked
+ * network names the proxy and the direct attempt instead of one opaque error.
+ *
+ * `APPLE_WALLPAPER_PROXY` forces the route: an http://host:port value is used
+ * as given, and "direct" skips every proxy. Otherwise the browser's proxy is
+ * tried first (a filtered network usually reaches Apple only through it) and a
+ * direct connection second. */
 static int open_request(const wchar_t *url, int allow_apple_ca,
                         http_handles *out, char *error, int error_cap) {
+  wchar_t forced[512] = {0};
+  const char *route = getenv("APPLE_WALLPAPER_PROXY");
+  if (route && *route) {
+    size_t length = strlen(route);
+    if (length >= 512) length = 511;
+    for (size_t i = 0; i < length; i++) forced[i] = (unsigned char)route[i];
+    forced[length] = 0;
+  }
+  wchar_t system[512] = {0};
+  system_proxy(system, 512);
+  int direct = route && *route && !_wcsicmp(forced, L"direct");
+
+  char first[512] = {0};
+  int tried = 0;
+  if (!direct && forced[0] && open_with_proxy(url, forced, allow_apple_ca, out,
+                                             error, error_cap)) {
+    snprintf(g_route, sizeof g_route, "forced %ls", forced);
+    return 1;
+  }
+  if (!direct && forced[0]) {
+    snprintf(first, sizeof first, "%s", error);
+    tried = 1;
+  }
+  if (!direct && system[0]) {
+    if (open_with_proxy(url, system, allow_apple_ca, out, error, error_cap)) {
+      snprintf(g_route, sizeof g_route, "system %ls", system);
+      return 1;
+    }
+    if (!tried) {
+      snprintf(first, sizeof first, "%s", error);
+      tried = 1;
+    } else {
+      char combined[512];
+      snprintf(combined, sizeof combined, "%s; %s", first, error);
+      snprintf(first, sizeof first, "%s", combined);
+    }
+  }
+  if (open_with_proxy(url, NULL, allow_apple_ca, out, error, error_cap)) {
+    snprintf(g_route, sizeof g_route, "direct");
+    return 1;
+  }
+  if (tried) {
+    char combined[512];
+    snprintf(combined, sizeof combined, "%s; %s", first, error);
+    snprintf(error, error_cap, "%s", combined);
+  }
+  return 0;
+}
+
+
+/* Opens one request over one route: a named proxy when `proxy` is set, and a
+ * direct connection otherwise. */
+static int open_with_proxy(const wchar_t *url, const wchar_t *proxy,
+                           int allow_apple_ca, http_handles *out,
+                           char *error, int error_cap) {
   wchar_t host[256], path[1024];
   int secure = 0, port = 0;
   split_url(url, host, 256, path, 1024, &secure, &port);
@@ -192,13 +261,11 @@ static int open_request(const wchar_t *url, int allow_apple_ca,
     return 0;
   }
   memset(out, 0, sizeof *out);
-  wchar_t server[512];
-  system_proxy(server, 512);
-  int named = server[0] != 0;
+  int named = proxy && proxy[0] != 0;
   out->session = WinHttpOpen(L"wallpaper-engine/0.2",
                              named ? WINHTTP_ACCESS_TYPE_NAMED_PROXY
-                                   : WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                             named ? server : WINHTTP_NO_PROXY_NAME,
+                                   : WINHTTP_ACCESS_TYPE_NO_PROXY,
+                             named ? proxy : WINHTTP_NO_PROXY_NAME,
                              WINHTTP_NO_PROXY_BYPASS, 0);
   if (!out->session) {
     snprintf(error, error_cap, "WinHttpOpen failed (%lu)", GetLastError());

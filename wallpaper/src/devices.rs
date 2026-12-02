@@ -58,6 +58,8 @@ extern "C" {
     pub fn video_redraw(video: *mut VideoOpaque);
     pub fn video_state(video: *const VideoOpaque) -> c_int;
 
+    pub fn http_last_route() -> *const c_char;
+
     pub fn http_stream_open(url: *const c_char, error: *mut c_char, cap: c_int) -> *mut c_void;
     pub fn http_stream_total(stream: *mut c_void) -> c_double;
     pub fn http_stream_read(
@@ -130,6 +132,13 @@ fn c_path(path: &Path) -> CString {
         .unwrap_or(&text)
         .to_string();
     CString::new(text.as_bytes()).unwrap_or_default()
+}
+
+/// The route the last successful transfer used, for the journal: a forced
+/// proxy, the system proxy, or a direct connection.
+pub fn last_route() -> String {
+    let text = unsafe { CStr::from_ptr(http_last_route()) };
+    text.to_string_lossy().into_owned()
 }
 
 /// One two-slot video surface for a display window.

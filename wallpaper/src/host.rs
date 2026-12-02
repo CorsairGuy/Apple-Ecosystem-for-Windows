@@ -1300,7 +1300,15 @@ impl Host {
         let url = path.to_string_lossy().to_string();
         match crate::memory::state(&url) {
             crate::memory::Load::Downloading => return,
-            crate::memory::Load::Ready => {}
+            crate::memory::Load::Ready => {
+                if self.last_download_log != url {
+                    self.last_download_log = url.clone();
+                    debug(
+                        log,
+                        &format!("DOWNLOAD ok {url} route={}", crate::devices::last_route()),
+                    );
+                }
+            }
             crate::memory::Load::Failed => {
                 // The decoder only sees an empty loopback body; the transfer's
                 // own reason is what names the real problem.

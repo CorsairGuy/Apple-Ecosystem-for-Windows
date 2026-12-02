@@ -45,6 +45,10 @@ void http_stream_close(void *stream);
 
 const char *http_last_cert_issuer(void);
 
+/* The route the last successful transfer used: a forced proxy, the system
+ * proxy, or a direct connection. */
+const char *http_last_route(void);
+
 #ifdef __cplusplus
 }
 #endif
