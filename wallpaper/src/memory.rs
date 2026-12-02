@@ -21,7 +21,13 @@ struct Clip {
     body: Mutex<Option<Arc<Vec<u8>>>>,
     finished: Mutex<(bool, Option<String>)>,
     ready: Condvar,
+    started: std::time::Instant,
 }
+
+/// A transfer that has produced nothing for this long is given up on. A CDN
+/// reached through a proxy that accepts the tunnel and then says nothing would
+/// otherwise leave the wallpaper waiting forever.
+const TRANSFER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
 
 impl Clip {
     fn new() -> Clip {
@@ -29,6 +35,7 @@ impl Clip {
             body: Mutex::new(None),
             finished: Mutex::new((false, None)),
             ready: Condvar::new(),
+            started: std::time::Instant::now(),
         }
     }
 
@@ -127,8 +134,19 @@ pub fn state(url: &str) -> Load {
     let Some(clip) = state.clips.get(&key) else {
         return Load::Downloading;
     };
-    let finished = clip.finished.lock().expect("clip lock");
+    let mut finished = clip.finished.lock().expect("clip lock");
     if !finished.0 {
+        if clip.started.elapsed() > TRANSFER_TIMEOUT {
+            *finished = (
+                true,
+                Some(format!(
+                    "no bytes in {} s; the proxy or the CDN never answered",
+                    TRANSFER_TIMEOUT.as_secs()
+                )),
+            );
+            clip.ready.notify_all();
+            return Load::Failed;
+        }
         return Load::Downloading;
     }
     if finished.1.is_some() {
@@ -200,6 +218,10 @@ fn download(clip: Arc<Clip>, url: String) {
         Ok(())
     })();
     let mut finished = clip.finished.lock().expect("clip lock");
+    if finished.0 && finished.1.is_some() {
+        // Already given up on by a waiter; late data must not turn it Ready.
+        return;
+    }
     match result {
         Ok(()) => {
             *clip.body.lock().expect("clip body") = Some(Arc::new(body));

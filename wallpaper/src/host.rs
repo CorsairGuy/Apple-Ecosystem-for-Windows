@@ -1133,7 +1133,7 @@ impl Host {
     }
 
     /// Starts a deferred open or cross-fade as soon as its clip is in memory.
-    fn advance_pending(&mut self) {
+    fn advance_pending(&mut self, log: &mut Option<std::fs::File>) {
         let Some(pending) = self.pending.as_ref() else {
             return;
         };
@@ -1141,8 +1141,19 @@ impl Host {
             Pending::Open { path, .. } => path,
             Pending::Crossfade { path, .. } => path,
         };
-        if crate::memory::state(&path.to_string_lossy()) == crate::memory::Load::Downloading {
-            return;
+        let url = path.to_string_lossy().to_string();
+        match crate::memory::state(&url) {
+            crate::memory::Load::Downloading => return,
+            crate::memory::Load::Ready => {}
+            crate::memory::Load::Failed => {
+                // The decoder only sees an empty loopback body; the transfer's
+                // own reason is what names the real problem.
+                if self.last_download_log != url {
+                    self.last_download_log = url.clone();
+                    let reason = crate::memory::failure(&url).unwrap_or_default();
+                    note(log, &format!("DOWNLOAD failed {url}: {reason}"));
+                }
+            }
         }
         match self.pending.take().expect("pending command") {
             Pending::Open {
@@ -1476,7 +1487,7 @@ fn run(
         let state = host.host_state();
         let commands = engine.tick(dt, &state);
         host.apply(commands, &mut log_file);
-        host.advance_pending();
+        host.advance_pending(&mut log_file);
         host.poll_devices();
         if let Some(text) = host.maintain(&config) {
             note(&mut log_file, &text);
