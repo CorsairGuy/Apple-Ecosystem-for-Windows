@@ -22,8 +22,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindow, GetWindowLongPtrW, GetWindowRect, IsWindow, IsWindowVisible, RegisterClassW,
     SendMessageTimeoutW,
     SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_STYLE, GW_CHILD, GW_HWNDFIRST,
-    GW_HWNDNEXT, HCURSOR, HMENU, HWND_TOP, HWND_TOPMOST, SMTO_NORMAL, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-    SW_HIDE, SW_SHOWNOACTIVATE, WNDCLASSW, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    GW_HWNDNEXT, HCURSOR, HMENU, HWND_TOP, HWND_TOPMOST, SMTO_NORMAL, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WNDCLASSW, WS_CHILD,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 use wallpaper_core::dynamic::daycycle::LocalDate;
@@ -372,6 +373,25 @@ pub fn hide_cursor_on(hwnd: HWND, hide: bool) {
             .unwrap_or_default();
             windows::Win32::UI::WindowsAndMessaging::SetCursor(arrow);
         }
+    }
+}
+
+/// Puts the saver back at the top of the topmost band without touching its
+/// position, size, visibility or focus state.
+pub fn raise_topmost(hwnd: HWND) {
+    if hwnd.0 == 0 {
+        return;
+    }
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
     }
 }
 

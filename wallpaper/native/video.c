@@ -74,16 +74,26 @@ static void capture_error(Video *v, GstMessage *message) {
   g_free(debug);
 }
 
-/* The system certificate store has no Apple root, so glib-networking refuses
- * an https clip before a byte arrives. The connection stays encrypted; only the
- * chain check is dropped, which is the same trust an http fetch would have. */
-static void relax_certificate(GstElement *bin, GstElement *source,
-                              gpointer data) {
+/* Apple's CDN is served over TLS under Apple's own root, which no public
+ * store carries. The host writes a CA file with that chain and points this
+ * variable at it, so souphttpsrc verifies the clip instead of skipping the
+ * check: strict TLS, no downgrade to plain HTTP, no proxy games. */
+static void trust_apple_cdn(GstElement *bin, GstElement *source,
+                            gpointer data) {
   (void)bin;
   (void)data;
-  if (source &&
-      g_object_class_find_property(G_OBJECT_GET_CLASS(source), "ssl-strict"))
+  if (!source) return;
+  GObjectClass *klass = G_OBJECT_GET_CLASS(source);
+  if (!g_object_class_find_property(klass, "ssl-ca-file")) return;
+  const char *ca = g_getenv("APPLE_GST_CA_FILE");
+  if (ca && *ca) {
+    g_object_set(source, "ssl-ca-file", ca, "ssl-use-system-ca-file", FALSE,
+                 "ssl-strict", TRUE, NULL);
+  } else {
+    /* No bundle (a bare build outside the app): keep the connection encrypted
+     * even though the chain cannot be anchored. */
     g_object_set(source, "ssl-strict", FALSE, NULL);
+  }
 }
 
 static void on_pad_added(GstElement *source, GstPad *pad, gpointer data) {
@@ -235,7 +245,7 @@ int video_open(Video *v, int slot, const char *path, int align,
   s->queue = gst_element_factory_make("queue", NULL);
   if (s->source)
     g_signal_connect(s->source, "source-setup",
-                     G_CALLBACK(relax_certificate), NULL);
+                     G_CALLBACK(trust_apple_cdn), NULL);
   if (!s->source || !s->queue) {
     if (error) snprintf(error, error_cap, "cannot create the source");
     release_slot(s);

@@ -384,6 +384,15 @@ struct Surface {
     play: bool,
     looping: bool,
     alpha: [f64; 2],
+    /// Dimming used by a layer change: the picture fades to black before the
+    /// window moves between the desktop and the saver layer, and back in after
+    /// it has moved. The reparent then happens while the screen is black, so
+    /// no empty or stale frame is ever visible.
+    fade: f64,
+    fade_target: f64,
+    /// The layer the window is physically in, as opposed to the layer the core
+    /// asked for: they differ while the fade is running.
+    placed_saver: bool,
     still_pair: Option<(PathBuf, PathBuf)>,
     still_weight: f64,
 }
@@ -410,8 +419,22 @@ impl Surface {
             play: false,
             looping: true,
             alpha: [1.0, 0.0],
+            fade: 1.0,
+            fade_target: 1.0,
+            placed_saver: false,
             still_pair: None,
             still_weight: 0.0,
+        }
+    }
+
+    /// Applies the core's crossfade weights on top of the layer fade.
+    fn push_alpha(&mut self) {
+        let fade = self.fade;
+        let weights = self.alpha;
+        if let Some(video) = &mut self.video {
+            for slot in 0..2 {
+                video.set_alpha(slot as u8, weights[slot] * fade);
+            }
         }
     }
 
@@ -548,6 +571,12 @@ struct Host {
     saver_active: HANDLE,
     host_ready: HANDLE,
     since_maintain: Instant,
+    /// When the last fade/pace tick ran, for the layer fade step.
+    last_tick: Instant,
+    /// A layer change waits for the fade to black before the window moves.
+    pending_place: bool,
+    /// Keeps the saver above windows that are themselves topmost.
+    raised_at: Instant,
 }
 
 impl Host {
@@ -628,6 +657,9 @@ impl Host {
             saver_active,
             host_ready,
             since_maintain: Instant::now(),
+            last_tick: Instant::now(),
+            pending_place: false,
+            raised_at: Instant::now(),
         };
         host.place_all();
         Ok(host)
@@ -661,6 +693,45 @@ impl Host {
     /// single-frame advance.
     fn throttle_tick(&mut self, log_file: &mut Option<std::fs::File>) {
         let now = Instant::now();
+        let dt = now
+            .saturating_duration_since(self.last_tick)
+            .as_secs_f64()
+            .min(0.1);
+        self.last_tick = now;
+        // The layer change is a dissolve: the picture goes to black, the window
+        // moves while nothing is visible, then the picture comes back.
+        const FADE_SECONDS: f64 = 0.30;
+        for surface in &mut self.surfaces {
+            if (surface.fade - surface.fade_target).abs() > 0.001 {
+                let step = dt / FADE_SECONDS;
+                // Never fully zero: a compositor with nothing to mix stops
+                // producing frames and the next Open would wait for a picture
+                // that never comes. Four percent is visually black.
+                const FADE_FLOOR: f64 = 0.04;
+                surface.fade = if surface.fade_target > surface.fade {
+                    (surface.fade + step).min(1.0)
+                } else {
+                    (surface.fade - step).max(FADE_FLOOR)
+                };
+                surface.push_alpha();
+            }
+        }
+        if self.pending_place
+            && self
+                .surfaces
+                .iter()
+                .all(|surface| surface.fade <= 0.041)
+        {
+            self.settle_place(log_file);
+        }
+        // A saver has to stay above everything, including windows that are
+        // topmost themselves and windows opened after it appeared.
+        if self.saver && self.raised_at.elapsed() > Duration::from_millis(1_000) {
+            self.raised_at = now;
+            for surface in &self.surfaces {
+                desktop::raise_topmost(surface.hwnd);
+            }
+        }
         for surface in &mut self.surfaces {
             let pace = surface.throttle.step(now);
             let Some(video) = &mut surface.video else {
@@ -733,6 +804,38 @@ impl Host {
                 }
             }
         }
+    }
+
+    /// Moves the windows to the layer the core asked for. Called once the
+    /// picture has faded to black, so the reparent is never seen.
+    fn settle_place(&mut self, log_file: &mut Option<std::fs::File>) {
+        self.pending_place = false;
+        if !self.saver {
+            let (worker, _) = desktop::request_worker();
+            self.worker = if worker.0 != 0 {
+                worker
+            } else {
+                desktop::fallback_worker()
+            };
+            if self.live {
+                self.linger_until = Some(Instant::now() + Duration::from_millis(3_000));
+            }
+        }
+        self.place_all();
+        for surface in &mut self.surfaces {
+            surface.placed_saver = self.saver;
+            surface.fade_target = 1.0;
+            surface.throttle.prime();
+        }
+        self.raised_at = Instant::now();
+        debug(
+            log_file,
+            if self.saver {
+                "LAYER fullscreen"
+            } else {
+                "LAYER desktop"
+            },
+        );
     }
 
     fn place_all(&mut self) {
@@ -821,12 +924,13 @@ impl Host {
                 Command::Alpha { slot, alpha } => {
                     for surface in &mut self.surfaces {
                         if let Some(video) = &mut surface.video {
-                            video.set_alpha(slot, alpha);
                             if alpha >= 0.999 {
                                 video.set_active(slot);
                             }
                         }
                         surface.alpha[slot as usize] = alpha;
+                        // The core's crossfade mixes on top of the layer fade.
+                        surface.push_alpha();
                     }
                 }
                 Command::Seek { position_ms } => {
@@ -924,22 +1028,23 @@ impl Host {
                             surface.throttle.ease_to(0.0);
                         }
                     }
-                    if !self.saver {
-                        let (worker, _) = desktop::request_worker();
-                        self.worker = if worker.0 != 0 {
-                            worker
-                        } else {
-                            desktop::fallback_worker()
-                        };
-                        if self.live {
-                            self.linger_until =
-                                Some(Instant::now() + Duration::from_millis(3_000));
-                        }
-                    }
-                    self.place_all();
+                    // The move itself waits for the picture to fade to black:
+                    // a visible window reparented between the desktop and the
+                    // fullscreen layer paints at least one frame from the wrong
+                    // layer, which is the flicker the saver used to show. A
+                    // Place for the layer the window is already in changes
+                    // nothing and must not black out the screen.
+                    let same_layer = self
+                        .surfaces
+                        .iter()
+                        .all(|surface| surface.placed_saver == self.saver);
                     for surface in &mut self.surfaces {
                         surface.throttle.prime();
+                        if !same_layer {
+                            surface.fade_target = 0.0;
+                        }
                     }
+                    self.pending_place = !same_layer;
                 }
                 Command::Cursor(show) => self.set_cursor(show),
                 Command::Still { base, over } => {

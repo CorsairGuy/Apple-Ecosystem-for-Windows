@@ -4,6 +4,7 @@
 //! and the wallpaper engine. Both run in their own threads; this process owns
 //! the tray icon, the settings window and their lifetimes.
 
+mod certs;
 mod config;
 mod icon;
 mod settings;
@@ -147,6 +148,7 @@ fn system_proxy() -> Option<String> {
 
 fn main() {
     init_logs();
+    certs::install();
     share_proxy_with_gstreamer();
     let config_path = config::default_path();
     let config = Config::load(&config_path);

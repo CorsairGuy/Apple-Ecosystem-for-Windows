@@ -2884,7 +2884,7 @@ dependencies = [
 [[package]]
 name = "wallpaper-core"
 version = "0.1.0"
-source = "git+https://github.com/CorsairGuy/Wallpaper?rev=ee7010a#ee7010aac84d619ffcfb9f671bd6f37bf80aa929"
+source = "git+https://github.com/CorsairGuy/Wallpaper?rev=c06f39e#c06f39e32f0a9ff9da90e171e92126b9c57c1343"
 dependencies = [
  "serde",
  "serde_json",
