@@ -186,8 +186,11 @@ impl Video {
     }
 
     /// Paints the next decoded frame while the pipeline is paused.
-    pub fn step(&mut self, frames: u32) {
-        unsafe { video_step(self.raw, frames as c_int) };
+    /// Paints the next decoded frame while the pipeline is paused. False means
+    /// the pipeline refused the step event, so the sink cannot step frames and
+    /// the caller has to pace the picture another way.
+    pub fn step(&mut self, frames: u32) -> bool {
+        unsafe { video_step(self.raw, frames as c_int) != 0 }
     }
 
     pub fn seek_ms(&mut self, ms: f64) {

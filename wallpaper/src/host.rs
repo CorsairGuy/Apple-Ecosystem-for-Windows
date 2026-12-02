@@ -228,6 +228,8 @@ enum Pace {
     Still,
     /// Present one more decoded frame now.
     Advance,
+    /// Fallback (no frame stepping): play inside the duty-cycle window.
+    Duty(bool),
 }
 
 /// Smooth motion for the saver transition.
@@ -247,6 +249,9 @@ struct Ease {
     target: f64,
     ease: Option<(Instant, f64)>,
     cycle_start: Instant,
+    /// False once the sink refused a frame step: slow motion falls back to
+    /// playing a slice of every window, which still moves but less evenly.
+    step_ok: bool,
 }
 
 /// Decoded frames per second of the clips, used to space single-frame steps.
@@ -259,6 +264,7 @@ impl Ease {
             target: 1.0,
             ease: None,
             cycle_start: Instant::now(),
+            step_ok: true,
         }
     }
 
@@ -277,6 +283,18 @@ impl Ease {
     /// not immediately followed by another step.
     fn prime(&mut self) {
         self.cycle_start = Instant::now();
+    }
+
+    fn rate(&self) -> f64 {
+        self.rate
+    }
+
+    fn set_step_ok(&mut self, ok: bool) {
+        self.step_ok = ok;
+    }
+
+    fn step_ok(&self) -> bool {
+        self.step_ok
     }
 
     fn play(&mut self) {
@@ -319,6 +337,22 @@ impl Ease {
         if rate >= 0.98 {
             return Pace::Play;
         }
+        if !self.step_ok {
+            // The sink cannot step frames. Play a slice of every window
+            // instead, so the picture still slows down and never freezes for
+            // the whole ease while waiting for a frame that never comes.
+            const WINDOW_MS: f64 = 120.0;
+            let play_ms = rate * WINDOW_MS;
+            if play_ms < 12.0 {
+                return Pace::Still;
+            }
+            let mut elapsed = now.saturating_duration_since(self.cycle_start).as_secs_f64() * 1000.0;
+            if elapsed >= WINDOW_MS {
+                self.cycle_start = now;
+                elapsed = 0.0;
+            }
+            return Pace::Duty(elapsed < play_ms);
+        }
         if rate <= 0.01 {
             return Pace::Still;
         }
@@ -341,6 +375,10 @@ struct Surface {
     kind: SurfaceKind,
     throttle: Ease,
     pace: Option<Pace>,
+    /// First advance of a ramp, with the media position it started from: a
+    /// step that never moves the picture is the sign that stepping does not
+    /// work and the fallback has to take over.
+    step_probe: Option<(Instant, f64)>,
     item: PathBuf,
     position_ms: f64,
     play: bool,
@@ -366,6 +404,7 @@ impl Surface {
             kind: SurfaceKind::Video,
             throttle: Ease::new(),
             pace: None,
+            step_probe: None,
             item: PathBuf::new(),
             position_ms: 0.0,
             play: false,
@@ -620,7 +659,7 @@ impl Host {
 
     /// Applies the eased pace of every surface: full speed, still, or a
     /// single-frame advance.
-    fn throttle_tick(&mut self) {
+    fn throttle_tick(&mut self, log_file: &mut Option<std::fs::File>) {
         let now = Instant::now();
         for surface in &mut self.surfaces {
             let pace = surface.throttle.step(now);
@@ -640,12 +679,57 @@ impl Host {
                         surface.pace = Some(Pace::Still);
                     }
                 }
+                Pace::Duty(play) => {
+                    let target = if play { Pace::Play } else { Pace::Still };
+                    if surface.pace != Some(target) {
+                        if play {
+                            video.play();
+                        } else {
+                            video.pause();
+                        }
+                        surface.pace = Some(target);
+                    }
+                }
                 Pace::Advance => {
                     if surface.pace != Some(Pace::Still) {
                         video.pause();
                         surface.pace = Some(Pace::Still);
                     }
-                    video.step(1);
+                    let rate = surface.throttle.rate();
+                    let started = surface.step_probe.map(|(at, _)| at);
+                    let before = surface.step_probe.map(|(_, ms)| ms).unwrap_or(0.0);
+                    let stepped = video.step(1);
+                    let media_ms = video.frame_ms();
+                    if !stepped {
+                        surface.throttle.set_step_ok(false);
+                        surface.step_probe = None;
+                        debug(log_file, "STEP refused by the sink; using the duty-cycle fallback");
+                    } else {
+                        // A pipeline that has not reported a position yet says
+                        // nothing about the sink's ability to present frames, so
+                        // such a step is never used to judge it.
+                        if media_ms > 0.0 && surface.step_probe.is_none() {
+                            surface.step_probe = Some((Instant::now(), media_ms));
+                        } else if started.is_some_and(|at| at.elapsed() > Duration::from_millis(1_500))
+                            && media_ms > 0.0
+                            && media_ms <= before + 5.0
+                        {
+                            // The sink accepted the events but no picture ever
+                            // appeared: the same freeze the fallback exists for.
+                            surface.throttle.set_step_ok(false);
+                            surface.step_probe = None;
+                            debug(
+                                log_file,
+                                &format!(
+                                    "STEP moved nothing (from {before:.1} ms at {media_ms:.1} ms); using the duty-cycle fallback"
+                                ),
+                            );
+                        }
+                        debug(
+                            log_file,
+                            &format!("STEP rate={rate:.2} ms={media_ms:.1}"),
+                        );
+                    }
                 }
             }
         }
@@ -809,10 +893,22 @@ impl Host {
                     // empty swap chain flashes its bare surface for a frame,
                     // which read as a flicker at the start of the saver.
                     for surface in &mut self.surfaces {
-                        if let Some(video) = &mut surface.video {
-                            video.pause();
-                            video.step(1);
-                            surface.pace = Some(Pace::Still);
+                        surface.step_probe = None;
+                        let Some(video) = &mut surface.video else {
+                            continue;
+                        };
+                        video.pause();
+                        let stepped = video.step(1);
+                        surface.pace = Some(Pace::Still);
+                        if !stepped {
+                            surface.throttle.set_step_ok(false);
+                            debug(
+                                log,
+                                "STEP refused by the sink; using the duty-cycle fallback",
+                            );
+                        } else if !surface.throttle.step_ok() {
+                            surface.throttle.set_step_ok(true);
+                            debug(log, "STEP accepted again; using frame stepping");
                         }
                     }
                     // The layer is already on screen when the picture starts
@@ -1166,6 +1262,19 @@ fn pump_messages() -> bool {
     true
 }
 
+/// True when `APPLE_WALLPAPER_DEBUG=1` is set for this host.
+fn debug_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("APPLE_WALLPAPER_DEBUG").is_some())
+}
+
+/// A diagnostic line that is only written in a debug run.
+fn debug(log_file: &mut Option<std::fs::File>, text: &str) {
+    if debug_enabled() {
+        note(log_file, text);
+    }
+}
+
 /// Writes one line to the host log when it could be opened.
 fn note(log_file: &mut Option<std::fs::File>, text: &str) {
     use std::io::Write;
@@ -1264,7 +1373,7 @@ fn run(
             host.apply(commands, &mut log_file);
         }
 
-        host.throttle_tick();
+        host.throttle_tick(&mut log_file);
 
         let dt = last.elapsed().as_secs_f64() * 1000.0;
         last = Instant::now();
