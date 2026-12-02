@@ -454,14 +454,11 @@ void *http_stream_open(const char *url, char *error, int error_cap) {
     snprintf(error, error_cap, "out of memory");
     return NULL;
   }
-  if (!open_request(wide, 0, &stream->handles, error, error_cap)) {
-    char first[512];
-    snprintf(first, sizeof first, "%s", error ? error : "request failed");
-    if (!open_request(wide, 1, &stream->handles, error, error_cap)) {
-      snprintf(error, error_cap, "%s; retry: %s", first, error ? error : "?");
-      free(stream);
-      return NULL;
-    }
+  /* Verify Apple hosts against the pinned issuer on each route immediately;
+   * trying direct first after a proxy CA failure can consume the whole timeout. */
+  if (!open_request(wide, 1, &stream->handles, error, error_cap)) {
+    free(stream);
+    return NULL;
   }
   stream->total = content_length(stream->handles.request);
   return stream;

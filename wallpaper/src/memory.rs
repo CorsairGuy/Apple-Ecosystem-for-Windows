@@ -21,13 +21,13 @@ struct Clip {
     body: Mutex<Option<Arc<Vec<u8>>>>,
     finished: Mutex<(bool, Option<String>)>,
     ready: Condvar,
-    started: std::time::Instant,
+    last_progress: Mutex<std::time::Instant>,
 }
 
 /// A transfer that has produced nothing for this long is given up on. A CDN
 /// reached through a proxy that accepts the tunnel and then says nothing would
 /// otherwise leave the wallpaper waiting forever.
-const TRANSFER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+const TRANSFER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 
 impl Clip {
     fn new() -> Clip {
@@ -35,7 +35,7 @@ impl Clip {
             body: Mutex::new(None),
             finished: Mutex::new((false, None)),
             ready: Condvar::new(),
-            started: std::time::Instant::now(),
+            last_progress: Mutex::new(std::time::Instant::now()),
         }
     }
 
@@ -136,7 +136,7 @@ pub fn state(url: &str) -> Load {
     };
     let mut finished = clip.finished.lock().expect("clip lock");
     if !finished.0 {
-        if clip.started.elapsed() > TRANSFER_TIMEOUT {
+        if clip.last_progress.lock().expect("progress lock").elapsed() > TRANSFER_TIMEOUT {
             *finished = (
                 true,
                 Some(format!(
@@ -175,6 +175,20 @@ pub fn failure(url: &str) -> Option<String> {
     finished.1.clone()
 }
 
+/// Allow the engine's next retry to create a fresh transfer.
+pub fn forget_failed(url: &str) {
+    let key = key_for(url);
+    let mut state = store().lock().expect("store lock");
+    let failed = state.clips.get(&key).is_some_and(|clip| {
+        let finished = clip.finished.lock().expect("clip lock");
+        finished.0 && finished.1.is_some()
+    });
+    if failed {
+        state.clips.remove(&key);
+        state.order.retain(|entry| entry != &key);
+    }
+}
+
 /// Downloads a clip that is expected to play later.
 pub fn prefetch(url: &str) {
     if url.starts_with("http://") || url.starts_with("https://") {
@@ -199,6 +213,7 @@ fn download(clip: Arc<Clip>, url: String) {
                 break;
             }
             body.extend_from_slice(&buffer[..read]);
+            *clip.last_progress.lock().expect("progress lock") = std::time::Instant::now();
         }
         // An empty or short body used to count as a finished download: the
         // loopback then served a few zero bytes and GStreamer reported "can't

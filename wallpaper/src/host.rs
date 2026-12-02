@@ -14,6 +14,24 @@ use std::time::{Duration, Instant};
 
 use wallpaper_core::control::ControlCommand;
 use wallpaper_core::engine::{Command, Engine, EngineConfig, Event, HostState, Layer, SAVER_EASE_MS};
+
+extern "C" {
+    fn clock_create(owner: isize, x: i32, y: i32, width: i32, height: i32) -> isize;
+    fn clock_show(hwnd: isize, show: i32);
+    fn clock_destroy(hwnd: isize);
+}
+
+fn load_clock_font() {
+    static FONT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    FONT.get_or_init(|| {
+        static DATA: &[u8] = include_bytes!("../assets/Inter.ttf");
+        let mut count = 0u32;
+        let handle = unsafe { windows::Win32::Graphics::Gdi::AddFontMemResourceEx(
+            DATA.as_ptr().cast(), DATA.len() as u32, None, &mut count,
+        ) };
+        handle.0 as usize
+    });
+}
 use wallpaper_core::monitor::MonitorRect;
 use wallpaper_core::status::EngineStatus;
 
@@ -158,6 +176,14 @@ unsafe extern "system" fn surface_proc(
 ) -> LRESULT {
     if WM_INPUT_MESSAGES.contains(&message) {
         if message == 0x0200 {
+            // Windows can send WM_MOUSEMOVE merely because the topmost
+            // window appeared under a stationary cursor. It is not input and
+            // must not dismiss the saver. A real move refreshes the system's
+            // last-input clock; this also works on the very first entry,
+            // when POINTER_POS has not yet been initialized.
+            if desktop::idle_ms() >= 250 {
+                return LRESULT(0);
+            }
             let position = unsafe { GetMessagePos() };
             let x = (position & 0xffff) as u16 as i16 as i64;
             let y = ((position >> 16) & 0xffff) as u16 as i16 as i64;
@@ -414,6 +440,7 @@ struct Surface {
     /// The saver window for this monitor: created once, topmost, never
     /// activated, and only ever shown or hidden.
     saver: HWND,
+    clock: HWND,
     rect: MonitorRect,
     video: Option<Video>,
     still: Option<Still>,
@@ -448,6 +475,8 @@ impl Surface {
         } else {
             HWND(0)
         };
+        load_clock_font();
+        let clock = HWND(unsafe { clock_create(saver.0, rect.x, rect.y, rect.w, rect.h) });
         // One decoder for both surfaces: the desktop window and the saver
         // window present the same decoded frame, so the saver is never ahead
         // of or behind the wallpaper.
@@ -459,6 +488,7 @@ impl Surface {
         Surface {
             hwnd,
             saver,
+            clock,
             rect,
             video,
             still: None,
@@ -569,13 +599,9 @@ impl Surface {
     /// the saver surface, because that surface is fed from the same decoder
     /// while its window is hidden.
     fn prepare_saver(&mut self) -> Result<(), String> {
-        let video = self
-            .video
+        self.video
             .as_ref()
             .ok_or_else(|| "the shared video output is unavailable".to_string())?;
-        if video.presented() <= 0 {
-            return Err("no frame has been presented yet".to_string());
-        }
         self.saver_prepared = true;
         Ok(())
     }
@@ -596,6 +622,7 @@ impl Surface {
             return;
         }
         self.saver_shown = true;
+        unsafe { clock_show(self.clock.0, 1); }
         if let Some(video) = &mut self.video {
             video.saver_enabled(true);
         }
@@ -619,6 +646,7 @@ impl Surface {
         }
         desktop::show_saver(self.saver, self.rect, true);
         self.saver_shown = true;
+        unsafe { clock_show(self.clock.0, 1); }
     }
 
     /// Hides the saver. Nothing is reparented and the wallpaper window keeps
@@ -631,6 +659,7 @@ impl Surface {
             .map(|video| video.frame_ms())
             .filter(|at| *at > 0.0);
         if self.saver_shown {
+            unsafe { clock_show(self.clock.0, 0); }
             desktop::show_saver(self.saver, self.rect, false);
             self.saver_shown = false;
         }
@@ -840,11 +869,9 @@ impl Host {
                 for surface in &mut self.surfaces {
                     surface.reveal_saver();
                     if surface.saver_shown {
-                        // The window is composed with the frame that was
-                        // already presented; only now does the picture move.
-                        if let Some(video) = &mut surface.video {
-                            video.play();
-                        }
+                        // appsink can accept a STEP and then stall forever
+                        // after the ramp. Start continuous playback directly.
+                        if let Some(video) = &mut surface.video { video.play(); }
                         surface.throttle.play();
                         surface.pace = Some(Pace::Play);
                     }
@@ -1139,20 +1166,29 @@ impl Host {
                 }
                 Command::Seek { position_ms } => {
                     for surface in &mut self.surfaces {
-                        if let Some(video) = &mut surface.video {
-                            video.seek_ms(position_ms);
+                        // Entering the saver reuses the already displayed
+                        // frame. Seeking the same clip here makes the shared
+                        // surface jump immediately before it is revealed.
+                        if !self.saver_pending {
+                            if let Some(video) = &mut surface.video {
+                                video.seek_ms(position_ms);
+                            }
+                            surface.position_ms = position_ms;
                         }
-                        surface.position_ms = position_ms;
                     }
                 }
                 Command::Play => {
                     for surface in &mut self.surfaces {
-                        if let Some(video) = &mut surface.video {
-                            video.play();
-                        }
-                        surface.throttle.resume();
-                        surface.pace = Some(Pace::Play);
                         surface.play = true;
+                        // Desktop shows a still; only a visible saver may
+                        // start the shared timeline.
+                        if self.saver && surface.saver_shown && !self.saver_pending {
+                            if let Some(video) = &mut surface.video {
+                                video.play();
+                            }
+                            surface.throttle.resume();
+                            surface.pace = Some(Pace::Play);
+                        }
                     }
                 }
                 Command::Pause => {
@@ -1258,7 +1294,7 @@ impl Host {
                     let reason = crate::memory::failure(&url).unwrap_or_default();
                     note(log, &format!("DOWNLOAD failed {url}: {reason}"));
                 }
-                false
+                true
             }
         }
     }
@@ -1270,7 +1306,9 @@ impl Host {
         self.awaiting = Some(0);
         let mut failure = None;
         for surface in &mut self.surfaces {
-            if let Err(error) = surface.open_video(&path, position_ms, play, looping) {
+            let saver_playing = self.saver && surface.saver_shown && !self.saver_pending;
+            let start_ms = if self.saver { position_ms } else { 0.0 };
+            if let Err(error) = surface.open_video(&path, start_ms, play && saver_playing, looping) {
                 failure = Some(error);
             }
         }
@@ -1333,6 +1371,11 @@ impl Host {
                     let reason = crate::memory::failure(&url).unwrap_or_default();
                     note(log, &format!("DOWNLOAD failed {url}: {reason}"));
                 }
+                let reason = crate::memory::failure(&url).unwrap_or_else(|| "download failed".into());
+                self.pending = None;
+                crate::memory::forget_failed(&url);
+                push_event(Event::Failed(reason));
+                return;
             }
         }
         match self.pending.take().expect("pending command") {
@@ -1459,6 +1502,7 @@ impl Host {
             surface.video = None;
             surface.still = None;
             surface.saver_still = None;
+            unsafe { clock_destroy(surface.clock.0); }
             desktop::destroy(surface.saver);
             desktop::destroy(surface.hwnd);
         }
@@ -1525,6 +1569,7 @@ impl Host {
             surface.video = None;
             surface.still = None;
             surface.saver_still = None;
+            unsafe { clock_destroy(surface.clock.0); }
             desktop::destroy(surface.saver);
             desktop::destroy(surface.hwnd);
         }

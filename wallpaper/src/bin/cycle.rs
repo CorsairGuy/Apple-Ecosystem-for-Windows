@@ -90,7 +90,7 @@ fn main() {
     config.idle_seconds = 0.0;
     // The person at the keyboard would end every saver run within 60 ms; the
     // harness drives enter/leave itself and measures what the surfaces do.
-    config.ignore_input = true;
+    config.ignore_input = std::env::var_os("APPLE_CYCLE_REAL_INPUT").is_none();
     config.offline = true;
     config.state_dir = state_dir.clone();
     config.cache_dir = state_dir.join("cache");
@@ -125,6 +125,17 @@ fn main() {
     let mut cursor = read_log(&log_path).len();
 
     for cycle in 1..=cycles {
+        if std::env::var_os("APPLE_CYCLE_REAL_INPUT").is_some() {
+            let until = Instant::now() + Duration::from_secs(20);
+            while wallpaper::desktop::idle_ms() < 1500 && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            if wallpaper::desktop::idle_ms() < 1500 {
+                eprintln!("cycle {cycle}: cannot test while real input is active");
+                missing += 1;
+                continue;
+            }
+        }
         let fg_before = foreground();
         let entered = Instant::now();
         host.control(ControlCommand::Enter);
@@ -156,7 +167,28 @@ fn main() {
             );
         }
 
-        std::thread::sleep(Duration::from_millis(1200));
+        std::thread::sleep(Duration::from_millis(4200));
+
+        // A successful window show is insufficient: verify that the video
+        // continues producing frames throughout the visible saver interval.
+        let playback_log = read_log(&log_path);
+        let presented_at_show = value(&line, "presented=").unwrap_or(0.0);
+        let frame_counts: Vec<f64> = playback_log[shown_at.min(playback_log.len())..]
+            .lines()
+            .filter(|line| line.starts_with("VIDEO "))
+            .filter_map(|line| value(line, "presented="))
+            .collect();
+        if frame_counts.last().is_none_or(|frames| *frames < presented_at_show + 90.0)
+            || frame_counts.len() < 3
+            || frame_counts.windows(2).any(|pair| pair[1] - pair[0] < 15.0) {
+            missing += 1;
+            eprintln!("cycle {cycle}: playback stalled or did not sustain the expected cadence: {frame_counts:?}");
+        }
+
+        if !config_ignore_input(&read_log(&log_path), shown_at) {
+            missing += 1;
+            eprintln!("cycle {cycle}: saver exited from input before the test requested it");
+        }
 
         let left = Instant::now();
         host.control(ControlCommand::Leave);
@@ -215,4 +247,8 @@ fn main() {
     if changed > 0 || missing > 0 || final_fg != baseline {
         std::process::exit(1);
     }
+}
+
+fn config_ignore_input(log: &str, from: usize) -> bool {
+    !log[from.min(log.len())..].contains("SAVER leave reason=input")
 }
