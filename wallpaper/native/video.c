@@ -1,15 +1,141 @@
-/* Two-slot video surface: d3d11compositor blends both decoders on the GPU
- * into one d3d11videosink swap chain, so a dissolve is a per-frame mix and
- * never a second window with its own alpha. */
+/* One decoded picture, two surfaces.
+ *
+ * The compositor used to end in a `d3d11videosink` per window: one pipeline for
+ * the wallpaper and a second one for the saver, each with its own decoder and
+ * its own swap chain. Two decoders meant two different frames, and a swap chain
+ * attached to a hidden window has nothing presented when the window is shown,
+ * so the saver could appear before its first picture. Buffers arriving at a
+ * sink are no proof either: they say a decoder produced a frame, not that the
+ * desktop has it.
+ *
+ * This layer keeps one decoded stream. The compositor's output is converted to
+ * one BGRA texture per frame and copied on the GPU into two swap chains:
+ *
+ *   - the desktop chain, bound to the wallpaper window for its whole life;
+ *   - the saver chain, a DXGI composition swap chain bound to a
+ *     DirectComposition visual of the saver window.
+ *
+ * The saver window is created once and stays hidden; its chain receives every
+ * frame anyway, because a composition swap chain is presented to the
+ * compositor, not to a visible window. Showing the window therefore reveals a
+ * picture that is already there, and both surfaces show the same decoded frame
+ * at any moment. Nothing is reparented, no focus is requested and no second
+ * decoder exists to fall out of step.
+ *
+ * Slow motion still steps whole frames on the paused pipeline: the step event
+ * reaches the appsink, which copies the picture into both chains exactly as it
+ * does during playback.
+ */
+#define _WIN32_WINNT 0x0A00
+#define WINVER 0x0A00
 #define _CRT_SECURE_NO_WARNINGS
 #include "video.h"
 
 #include <gst/gst.h>
+#include <gst/app/gstappsink.h>
+#include <gst/d3d11/gstd3d11.h>
 #include <gst/video/videooverlay.h>
+
+#include <d3d11.h>
+#include <dxgi1_2.h>
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* The SDK headers declare these interfaces, but the GUIDs are normally
+ * available only through __uuidof in C++; the values are fixed by the API. */
+static const GUID kIidDxgiDevice = {
+    0x54ec77fa, 0x1377, 0x44e6, {0x8c, 0x32, 0x88, 0xfd, 0x5f, 0xa4, 0xc8, 0x4c}};
+static const GUID kIidDxgiFactory2 = {
+    0x50c83a1c, 0xe072, 0x4c48, {0x87, 0xb0, 0x36, 0x30, 0xfa, 0x36, 0xa6, 0xd0}};
+static const GUID kIidD3D11Texture2D = {
+    0x6f15aaf2, 0xd208, 0x4e89, {0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c}};
+static const GUID kIidCompositionDevice = {
+    0xc37ea93a, 0xe7aa, 0x450d, {0xb1, 0x6f, 0x97, 0x46, 0xcb, 0x04, 0x07, 0xf3}};
+static const GUID kIidCompositionDesktopDevice = {
+    0x5f4633fe, 0x1e08, 0x4cb8, {0x8c, 0x75, 0xce, 0x24, 0x33, 0x3f, 0x56, 0x02}};
+
+/* The MinGW dcomp.h is written for C++ and does not compile in C, so the
+ * interfaces this file needs are declared here. Only the vtable layout
+ * matters:
+ *
+ *   - the fourth slot is Commit for every DirectComposition device;
+ *   - IDCompositionDevice has CreateTargetForHwnd at slot 6 and CreateVisual
+ *     at slot 7;
+ *   - IDCompositionDesktopDevice has CreateVisual at slot 6 and
+ *     CreateTargetForHwnd at slot 24, because its other factories come first;
+ *   - a visual has SetContent at slot 15, after twelve Set* methods.
+ *
+ * A Win32 desktop process must use the desktop device, so both layouts are
+ * named instead of assuming the base one. Calling CreateTargetForHwnd through
+ * the wrong index crashes rather than returning an error.
+ */
+typedef struct CompDevice CompDevice;
+typedef struct CompTarget CompTarget;
+typedef struct CompVisual CompVisual;
+
+typedef struct {
+  HRESULT(STDMETHODCALLTYPE *QueryInterface)(CompVisual *, const GUID *, void **);
+  ULONG(STDMETHODCALLTYPE *AddRef)(CompVisual *);
+  ULONG(STDMETHODCALLTYPE *Release)(CompVisual *);
+  /* SetOffsetX/Y, SetTransform, SetTransformParent, SetEffect,
+   * SetBitmapInterpolationMode, SetBorderMode, SetClip. */
+  void *before_content[12];
+  HRESULT(STDMETHODCALLTYPE *SetContent)(CompVisual *, IUnknown *);
+} CompVisualVtbl;
+
+struct CompVisual {
+  const CompVisualVtbl *lpVtbl;
+};
+
+typedef struct {
+  HRESULT(STDMETHODCALLTYPE *QueryInterface)(CompTarget *, const GUID *, void **);
+  ULONG(STDMETHODCALLTYPE *AddRef)(CompTarget *);
+  ULONG(STDMETHODCALLTYPE *Release)(CompTarget *);
+  HRESULT(STDMETHODCALLTYPE *SetRoot)(CompTarget *, CompVisual *);
+} CompTargetVtbl;
+
+struct CompTarget {
+  const CompTargetVtbl *lpVtbl;
+};
+
+typedef struct {
+  HRESULT(STDMETHODCALLTYPE *QueryInterface)(void *, const GUID *, void **);
+  ULONG(STDMETHODCALLTYPE *AddRef)(void *);
+  ULONG(STDMETHODCALLTYPE *Release)(void *);
+  HRESULT(STDMETHODCALLTYPE *Commit)(void *);
+  /* The remaining device methods are reached by index, see the slots below. */
+  void *after_commit[23];
+} CompDeviceVtbl;
+
+struct CompDevice {
+  const CompDeviceVtbl *lpVtbl;
+};
+
+HRESULT WINAPI DCompositionCreateDevice(IDXGIDevice *device, const GUID *iid,
+                                       void **composition);
+HRESULT WINAPI DCompositionCreateDevice2(IUnknown *rendering_device,
+                                        const GUID *iid, void **composition);
+
+#define COMP_DESKTOP_VISUAL_SLOT 6
+#define COMP_DESKTOP_TARGET_SLOT 24
+#define COMP_BASE_VISUAL_SLOT 7
+#define COMP_BASE_TARGET_SLOT 6
+
+static HRESULT comp_create_visual(CompDevice *device, int slot,
+                                  CompVisual **out) {
+  typedef HRESULT(STDMETHODCALLTYPE *Fn)(void *, CompVisual **);
+  Fn fn = (Fn)((void **)device->lpVtbl)[slot];
+  return fn(device, out);
+}
+
+static HRESULT comp_create_target(CompDevice *device, int slot, HWND hwnd,
+                                  CompTarget **out) {
+  typedef HRESULT(STDMETHODCALLTYPE *Fn)(void *, HWND, BOOL, CompTarget **);
+  Fn fn = (Fn)((void **)device->lpVtbl)[slot];
+  return fn(device, hwnd, TRUE, out);
+}
 
 typedef struct {
   GstElement *source; /* uridecodebin */
@@ -36,10 +162,37 @@ typedef struct {
 struct Video {
   GstElement *pipeline;
   GstElement *mix;
+  GstElement *convert;
   GstElement *sink;
+  HWND desktop;
+  HWND saver;
+  /* Output size: the monitor the surface covers. Both swap chains use it, so
+   * one decoded frame fits both without a shader. */
+  int width;
+  int height;
   Slot slots[VIDEO_SLOTS];
   int active;
   int loop;
+
+  /* Presentation. Created from the same D3D11 device GStreamer decodes with,
+   * so a frame is copied between textures instead of being decoded twice. */
+  GstD3D11Device *gst_device;
+  ID3D11Device *device;
+  ID3D11DeviceContext *context;
+  IDXGIFactory2 *factory;
+  IDXGISwapChain1 *desktop_chain;
+  IDXGISwapChain1 *saver_chain;
+  CompDevice *composition;
+  CompTarget *saver_target;
+  CompVisual *saver_visual;
+  int desktop_composition;
+  /* A step event with intermediate=TRUE leaves the sink waiting for the next
+   * step; the sequence must be closed or no frame is ever delivered again. */
+  int stepping;
+  int saver_enabled;
+  gint presented;
+  gint saver_frames;
+  char present_error[256];
 
   char error[512];
 };
@@ -140,10 +293,264 @@ static void on_pad_added(GstElement *source, GstPad *pad, gpointer data) {
   }
 }
 
-Video *video_new(HWND window, char *error, int error_cap) {
+/* DirectComposition objects live in a COM apartment. The streaming thread that
+ * pulls samples owns them, so the apartment is entered there, once. */
+static void ensure_com(void) {
+  static GPrivate entered = G_PRIVATE_INIT(NULL);
+  if (g_private_get(&entered)) return;
+  HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+  if (SUCCEEDED(hr) || hr == RPC_E_CHANGED_MODE) g_private_set(&entered, "1");
+}
+
+static void release_presenter(Video *v) {
+  if (v->desktop_chain) {
+    v->desktop_chain->lpVtbl->Release(v->desktop_chain);
+    v->desktop_chain = NULL;
+  }
+  if (v->saver_visual) {
+    v->saver_visual->lpVtbl->Release(v->saver_visual);
+    v->saver_visual = NULL;
+  }
+  if (v->saver_target) {
+    v->saver_target->lpVtbl->Release(v->saver_target);
+    v->saver_target = NULL;
+  }
+  if (v->saver_chain) {
+    v->saver_chain->lpVtbl->Release(v->saver_chain);
+    v->saver_chain = NULL;
+  }
+  if (v->composition) {
+    v->composition->lpVtbl->Release(v->composition);
+    v->composition = NULL;
+  }
+  if (v->factory) {
+    v->factory->lpVtbl->Release(v->factory);
+    v->factory = NULL;
+  }
+  if (v->gst_device) {
+    gst_object_unref(v->gst_device);
+    v->gst_device = NULL;
+  }
+  v->device = NULL;
+  v->context = NULL;
+}
+
+static int swap_chain_desc(DXGI_SWAP_CHAIN_DESC1 *desc, int width, int height) {
+  memset(desc, 0, sizeof *desc);
+  desc->Width = (UINT)width;
+  desc->Height = (UINT)height;
+  desc->Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+  desc->SampleDesc.Count = 1;
+  desc->BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+  desc->BufferCount = 2;
+  desc->Scaling = DXGI_SCALING_STRETCH;
+  desc->SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+  desc->AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+  return 1;
+}
+
+static void presenter_failure(Video *v, const char *step, HRESULT hr) {
+  snprintf(v->present_error, sizeof v->present_error,
+           "%s failed (0x%08lx)", step, (unsigned long)hr);
+  if (g_getenv("APPLE_VIDEO_TRACE"))
+    fprintf(stderr, "presenter: %s (hr=0x%08lx)\n", step, (unsigned long)hr);
+}
+
+/* Builds both surfaces from the device the decoder is already using. The
+ * desktop pair is an ordinary HWND swap chain so it can live inside the
+ * wallpaper layer; the saver pair is a composition swap chain, which is
+ * content for a visual and can therefore hold a frame while its window is
+ * hidden. */
+static int create_presenter(Video *v, GstD3D11Device *device, int width,
+                            int height) {
+  release_presenter(v);
+  if (!device || width <= 0 || height <= 0) {
+    snprintf(v->present_error, sizeof v->present_error,
+             "no Direct3D11 device for the video output");
+    return 0;
+  }
+  v->gst_device = gst_object_ref(device);
+  v->device = gst_d3d11_device_get_device_handle(v->gst_device);
+  v->context = gst_d3d11_device_get_device_context_handle(v->gst_device);
+  IDXGIFactory1 *factory1 =
+      gst_d3d11_device_get_dxgi_factory_handle(v->gst_device);
+  if (!v->device || !v->context || !factory1) {
+    presenter_failure(v, "reading the D3D11 device", E_FAIL);
+    release_presenter(v);
+    return 0;
+  }
+  HRESULT hr = factory1->lpVtbl->QueryInterface(factory1, &kIidDxgiFactory2,
+                                                (void **)&v->factory);
+  if (FAILED(hr) || !v->factory) {
+    presenter_failure(v, "DXGI factory 2", hr);
+    release_presenter(v);
+    return 0;
+  }
+
+  DXGI_SWAP_CHAIN_DESC1 desc;
+  swap_chain_desc(&desc, width, height);
+  hr = v->factory->lpVtbl->CreateSwapChainForHwnd(
+      v->factory, (IUnknown *)v->device, v->desktop, &desc, NULL, NULL,
+      &v->desktop_chain);
+  if (FAILED(hr) || !v->desktop_chain) {
+    presenter_failure(v, "the desktop swap chain", hr);
+    release_presenter(v);
+    return 0;
+  }
+
+  if (v->saver) {
+    /* A Win32 desktop process needs IDCompositionDesktopDevice; asking for it
+     * without a rendering device lets DirectComposition pick the adapter. The
+     * older DXGI-device form stays as a fallback for systems without the
+     * desktop device. */
+    hr = DCompositionCreateDevice2(NULL, &kIidCompositionDesktopDevice,
+                                   (void **)&v->composition);
+    if (SUCCEEDED(hr) && v->composition) {
+      v->desktop_composition = 1;
+    } else {
+      IDXGIDevice *dxgi_device = NULL;
+      HRESULT query = v->device->lpVtbl->QueryInterface(
+          v->device, &kIidDxgiDevice, (void **)&dxgi_device);
+      if (SUCCEEDED(query) && dxgi_device) {
+        hr = DCompositionCreateDevice(dxgi_device, &kIidCompositionDevice,
+                                      (void **)&v->composition);
+        dxgi_device->lpVtbl->Release(dxgi_device);
+      } else {
+        hr = query;
+      }
+      if (FAILED(hr) || !v->composition) {
+        presenter_failure(v, "the composition device", hr);
+      }
+    }
+    if (v->composition) {
+      int visual_slot = v->desktop_composition ? COMP_DESKTOP_VISUAL_SLOT
+                                               : COMP_BASE_VISUAL_SLOT;
+      int target_slot = v->desktop_composition ? COMP_DESKTOP_TARGET_SLOT
+                                               : COMP_BASE_TARGET_SLOT;
+      hr = v->factory->lpVtbl->CreateSwapChainForComposition(
+          v->factory, (IUnknown *)v->device, &desc, NULL, &v->saver_chain);
+      if (FAILED(hr) || !v->saver_chain) {
+        presenter_failure(v, "the saver swap chain", hr);
+      } else {
+        hr = comp_create_visual(v->composition, visual_slot, &v->saver_visual);
+        if (FAILED(hr) || !v->saver_visual) {
+          presenter_failure(v, "the saver visual", hr);
+        } else {
+          hr = comp_create_target(v->composition, target_slot, v->saver,
+                                  &v->saver_target);
+          if (FAILED(hr) || !v->saver_target) {
+            presenter_failure(v, "the saver composition target", hr);
+          } else {
+            hr = v->saver_visual->lpVtbl->SetContent(
+                v->saver_visual, (IUnknown *)v->saver_chain);
+            if (SUCCEEDED(hr))
+              hr = v->saver_target->lpVtbl->SetRoot(v->saver_target,
+                                                    v->saver_visual);
+            if (SUCCEEDED(hr))
+              hr = v->composition->lpVtbl->Commit(v->composition);
+            if (FAILED(hr))
+              presenter_failure(v, "binding the saver visual", hr);
+          }
+        }
+      }
+    }
+  }
+
+  if (g_getenv("APPLE_VIDEO_TRACE"))
+    fprintf(stderr, "presenter ready %dx%d desktop-chain=%p saver-chain=%p "
+                    "error=%s | ",
+            width, height, (void *)v->desktop_chain, (void *)v->saver_chain,
+            v->present_error[0] ? v->present_error : "none");
+  v->width = width;
+  v->height = height;
+  return 1;
+}
+
+/* Copies one decoded picture into a swap chain and presents it. The copy is a
+ * GPU blit between two textures of the same size and format, so the frame the
+ * desktop shows and the frame the saver shows are the same pixels. */
+static int present_into(Video *v, IDXGISwapChain1 *chain, ID3D11Resource *source,
+                        guint subresource, int wait) {
+  if (!chain) return 0;
+  ID3D11Texture2D *back = NULL;
+  HRESULT hr = chain->lpVtbl->GetBuffer(chain, 0, &kIidD3D11Texture2D,
+                                        (void **)&back);
+  if (FAILED(hr) || !back) return 0;
+  v->context->lpVtbl->CopySubresourceRegion(v->context, (ID3D11Resource *)back,
+                                            0, 0, 0, 0, source, subresource,
+                                            NULL);
+  back->lpVtbl->Release(back);
+  hr = chain->lpVtbl->Present(chain, wait ? 1 : 0, 0);
+  /* DXGI_STATUS_OCCLUDED is normal for a window that is not on screen. */
+  return hr == S_OK || hr == DXGI_STATUS_OCCLUDED;
+}
+
+static void present_sample(Video *v, GstSample *sample) {
+  GstBuffer *buffer = gst_sample_get_buffer(sample);
+  GstCaps *caps = gst_sample_get_caps(sample);
+  int width = v->width;
+  int height = v->height;
+  if (caps) {
+    GstVideoInfo info;
+    if (gst_video_info_from_caps(&info, caps)) {
+      if (GST_VIDEO_INFO_WIDTH(&info) > 0) width = GST_VIDEO_INFO_WIDTH(&info);
+      if (GST_VIDEO_INFO_HEIGHT(&info) > 0) height = GST_VIDEO_INFO_HEIGHT(&info);
+    }
+  }
+  GstMemory *memory = buffer ? gst_buffer_peek_memory(buffer, 0) : NULL;
+  if (!memory || !gst_is_d3d11_memory(memory)) return;
+  GstD3D11Memory *d3d_memory = (GstD3D11Memory *)memory;
+  if (!v->desktop_chain || width != v->width || height != v->height) {
+    ensure_com();
+    if (!create_presenter(v, d3d_memory->device, width, height)) return;
+  }
+  ID3D11Resource *texture =
+      gst_d3d11_memory_get_resource_handle(d3d_memory);
+  guint subresource = gst_d3d11_memory_get_subresource_index(d3d_memory);
+  if (texture && v->context) {
+    gst_d3d11_device_lock(v->gst_device);
+    present_into(v, v->desktop_chain, texture, subresource, 1);
+    /* A composition swap chain is presented to DirectComposition, not to a
+     * window, so it keeps the current frame while the saver window is hidden.
+     * The waiter is not used there: the desktop present already paced the
+     * frame against the refresh, and a second vblank wait would halve it. */
+    int saver_presented =
+        present_into(v, v->saver_chain, texture, subresource, 0);
+    gst_d3d11_device_unlock(v->gst_device);
+    g_atomic_int_inc(&v->presented);
+    if (saver_presented) g_atomic_int_inc(&v->saver_frames);
+  }
+}
+
+/* A paused pipeline delivers its still picture as a preroll sample, not as a
+ * regular one. Both go through the same presentation, so the first frame is on
+ * both surfaces while the pipeline is still paused. */
+static GstFlowReturn on_preroll(GstAppSink *sink, gpointer data) {
+  GstSample *sample = gst_app_sink_pull_preroll(sink);
+  if (sample) {
+    present_sample(data, sample);
+    gst_sample_unref(sample);
+  }
+  return GST_FLOW_OK;
+}
+
+static GstFlowReturn on_sample(GstAppSink *sink, gpointer data) {
+  GstSample *sample = gst_app_sink_pull_sample(sink);
+  if (!sample) return GST_FLOW_EOS;
+  present_sample(data, sample);
+  gst_sample_unref(sample);
+  return GST_FLOW_OK;
+}
+
+Video *video_new(HWND desktop, HWND saver, int width, int height, char *error,
+                 int error_cap) {
   if (error && error_cap > 0) error[0] = '\0';
   Video *v = calloc(1, sizeof *v);
   if (!v) return NULL;
+  v->desktop = desktop;
+  v->saver = saver;
+  v->width = width;
+  v->height = height;
   for (int i = 0; i < VIDEO_SLOTS; i++) {
     g_mutex_init(&v->slots[i].lock);
     v->slots[i].slot = i;
@@ -151,50 +558,76 @@ Video *video_new(HWND window, char *error, int error_cap) {
   }
 
   v->mix = gst_element_factory_make("d3d11compositor", "mix");
-  v->sink = gst_element_factory_make("d3d11videosink", "sink");
-  if (!v->mix || !v->sink) {
-    /* Software mix + D3D sink keeps the engine working without the d3d11
-     * compositor plugin; the dissolve is identical, only the blending is on
-     * the CPU. */
+  v->convert = gst_element_factory_make("d3d11convert", "convert");
+  v->sink = gst_element_factory_make("appsink", "output");
+  if (!v->mix || !v->convert || !v->sink) {
     if (v->mix) gst_object_unref(v->mix);
-    if (v->sink) gst_object_unref(v->sink);
-    v->mix = gst_element_factory_make("compositor", "mix");
-    v->sink = gst_element_factory_make("d3dvideosink", "sink");
-  }
-  if (!v->mix || !v->sink) {
-    if (v->mix) gst_object_unref(v->mix);
+    if (v->convert) gst_object_unref(v->convert);
     if (v->sink) gst_object_unref(v->sink);
     for (int i = 0; i < VIDEO_SLOTS; i++) g_mutex_clear(&v->slots[i].lock);
     free(v);
-    if (error) snprintf(error, error_cap, "no video sink available");
+    if (error) snprintf(error, error_cap,
+                        "the Direct3D11 compositor is unavailable");
     return NULL;
   }
-  /* Frames are scheduled by their PTS against the pipeline clock, never by
-   * how often the monitor presents: the clip speed must not follow the
-   * refresh rate. */
-  g_object_set(v->sink, "force-aspect-ratio", TRUE, "sync", TRUE, NULL);
+  /* The compositor letters whole pictures into the monitor rectangle; the
+   * background must be black rather than a checker pattern. */
+  g_object_set(v->mix, "background", 1, "ignore-inactive-pads", TRUE, NULL);
+
+  /* One sample at a time, pulled by the caller: the sink's queue never holds
+   * more than the frame being presented, so a decoder cannot run ahead to the
+   * end of the clip. `sync` paces frames on the pipeline clock, which is what
+   * keeps the clip at its own speed. */
+  g_object_set(v->sink, "sync", TRUE, "max-buffers", 2, "drop", FALSE,
+               "emit-signals", TRUE, "enable-last-sample", FALSE, NULL);
+  GstCaps *output = gst_caps_new_simple(
+      "video/x-raw", "format", G_TYPE_STRING, "BGRA", "width", G_TYPE_INT,
+      width, "height", G_TYPE_INT, height, NULL);
+  GstCapsFeatures *features =
+      gst_caps_features_from_string("memory:D3D11Memory");
+  gst_caps_set_features(output, 0, features);
+  g_object_set(v->sink, "caps", output, NULL);
+  gst_caps_unref(output);
 
   v->pipeline = gst_pipeline_new("pipeline");
   if (!v->pipeline) {
     gst_object_unref(v->mix);
+    gst_object_unref(v->convert);
     gst_object_unref(v->sink);
     for (int i = 0; i < VIDEO_SLOTS; i++) g_mutex_clear(&v->slots[i].lock);
     free(v);
     if (error) snprintf(error, error_cap, "no pipeline");
     return NULL;
   }
+  /* Frames are scheduled by their PTS against the pipeline clock, never by
+   * how often the monitor presents: the clip speed must not follow the
+   * refresh rate. */
   gst_pipeline_use_clock(GST_PIPELINE(v->pipeline), gst_system_clock_obtain());
-  gst_bin_add_many(GST_BIN(v->pipeline), v->mix, v->sink, NULL);
-  if (!gst_element_link(v->mix, v->sink)) {
-    if (error) snprintf(error, error_cap, "cannot link the compositor");
+  gst_bin_add_many(GST_BIN(v->pipeline), v->mix, v->convert, v->sink, NULL);
+  if (!gst_element_link_many(v->mix, v->convert, v->sink, NULL)) {
+    if (error) snprintf(error, error_cap, "cannot link the video output");
     gst_object_unref(v->pipeline);
     for (int i = 0; i < VIDEO_SLOTS; i++) g_mutex_clear(&v->slots[i].lock);
     free(v);
     return NULL;
   }
-  gst_video_overlay_set_window_handle(GST_VIDEO_OVERLAY(v->sink),
-                                     (guintptr)window);
+  g_signal_connect(v->sink, "new-sample", G_CALLBACK(on_sample), v);
+  g_signal_connect(v->sink, "new-preroll", G_CALLBACK(on_preroll), v);
   return v;
+}
+
+void video_saver_enabled(Video *v, int enabled) {
+  /* The saver chain is fed whether or not the window is visible, so enabling
+   * it only records the state for diagnostics; no decoder changes hands. */
+  if (v) v->saver_enabled = enabled;
+}
+
+int video_saver_ready(const Video *v) {
+  return v && g_atomic_int_get((gint *)&v->saver_frames) > 0;
+}
+
+int video_presented(const Video *v) {
+  return v ? g_atomic_int_get((gint *)&v->presented) : 0;
 }
 
 static void release_slot(Slot *slot) {
@@ -264,7 +697,7 @@ static void release_slot(Slot *slot) {
 }
 
 int video_open(Video *v, int slot, const char *path, int align,
-                  char *error, int error_cap) {
+               char *error, int error_cap) {
   if (error && error_cap > 0) error[0] = '\0';
   if (!v || !v->pipeline || slot < 0 || slot >= VIDEO_SLOTS || !path)
     return 0;
@@ -291,14 +724,27 @@ int video_open(Video *v, int slot, const char *path, int align,
     snprintf(uri, sizeof uri, "%s", path);
   } else {
     char absolute[2048];
-    /* A long-path prefix (\?\) is not valid inside a file:// URI. */
+    /* The verbatim long-path prefix is the four bytes `\`, `\`, `?`, `\`, and
+     * it is not valid inside a file:// URI. It is matched byte by byte so a
+     * mistake in a C string literal cannot silently leave it in the URI. */
     const char *clean = path;
-    if (!strncmp(clean, "\\?\\", 4)) clean += 4;
+    if ((unsigned char)clean[0] == 92 && (unsigned char)clean[1] == 92 &&
+        (unsigned char)clean[2] == 63 && (unsigned char)clean[3] == 92)
+      clean += 4;
     if (!GetFullPathNameA(clean, sizeof absolute, absolute, NULL))
       snprintf(absolute, sizeof absolute, "%s", clean);
     snprintf(uri, sizeof uri, "file:///%s", absolute);
     for (char *c = uri + 8; *c; c++)
       if (*c == '\\') *c = '/';
+  }
+
+  /* APPLE_VIDEO_TRACE=1 names the URI actually handed to the decoder; a
+   * malformed file:// path is otherwise only visible as "Failed to start". */
+  if (g_getenv("APPLE_VIDEO_TRACE")) {
+    fprintf(stderr, "video_open slot=%d path=[%s] head=", slot, path);
+    for (int i = 0; i < 6 && path[i]; i++)
+      fprintf(stderr, "%02x ", (unsigned char)path[i]);
+    fprintf(stderr, " uri=[%s]\n", uri);
   }
 
   GstCaps *video_caps = gst_caps_from_string("video/x-raw(ANY)");
@@ -312,7 +758,11 @@ int video_open(Video *v, int slot, const char *path, int align,
     release_slot(s);
     return 0;
   }
-  g_object_set(s->mixpad, "alpha", 0.0, NULL);
+  /* Each picture is fitted into the whole monitor with its aspect ratio kept,
+   * so the output texture is exactly the size of both swap chains and a copy
+   * needs no shader. */
+  g_object_set(s->mixpad, "alpha", 0.0, "sizing-policy", 1, "xpos", 0, "ypos", 0,
+               "width", v->width, "height", v->height, NULL);
 
   gst_bin_add_many(GST_BIN(v->pipeline), s->source, s->queue, NULL);
   g_signal_connect(s->source, "pad-added", G_CALLBACK(on_pad_added), s);
@@ -367,9 +817,14 @@ void video_close(Video *v, int slot) {
 
 void video_free(Video *v) {
   if (!v) return;
+  /* Stop the whole graph before unlinking individual branches. Otherwise an
+   * active source can be waiting on a blocked compositor while teardown
+   * waits for the source, deadlocking the host thread at shutdown. This also
+   * ends the streaming thread before the swap chains go away. */
+  if (v->pipeline) gst_element_set_state(v->pipeline, GST_STATE_NULL);
   for (int i = 0; i < VIDEO_SLOTS; i++) release_slot(&v->slots[i]);
+  release_presenter(v);
   if (v->pipeline) {
-    gst_element_set_state(v->pipeline, GST_STATE_NULL);
     gst_object_unref(v->pipeline);
   }
   for (int i = 0; i < VIDEO_SLOTS; i++) g_mutex_clear(&v->slots[i].lock);
@@ -390,14 +845,28 @@ void video_set_active(Video *v, int slot) {
 
 int video_active(const Video *v) { return v ? v->active : 0; }
 
+/* Leaves stepping mode. Each step of a slow-motion ramp is sent with
+ * intermediate=TRUE so the sink knows more are coming; the closing step must
+ * have it cleared, otherwise the sink keeps waiting for the next step and
+ * never presents another frame, even though the pipeline reads as PLAYING. */
+static void end_stepping(Video *v) {
+  if (!v || !v->pipeline || !v->stepping) return;
+  v->stepping = 0;
+  gst_element_send_event(
+      v->pipeline,
+      gst_event_new_step(GST_FORMAT_BUFFERS, 1, 1.0, FALSE, FALSE));
+}
+
 int video_play(Video *v) {
   if (!v || !v->pipeline) return 0;
+  end_stepping(v);
   return gst_element_set_state(v->pipeline, GST_STATE_PLAYING) !=
          GST_STATE_CHANGE_FAILURE;
 }
 
 int video_pause(Video *v) {
   if (!v || !v->pipeline) return 0;
+  end_stepping(v);
   return gst_element_set_state(v->pipeline, GST_STATE_PAUSED) !=
          GST_STATE_CHANGE_FAILURE;
 }
@@ -426,12 +895,14 @@ int video_step(Video *v, int frames) {
       return 0;
     if (GST_STATE(v->pipeline) != GST_STATE_PAUSED) return 0;
   }
-  return gst_element_send_event(
-             v->pipeline,
-             gst_event_new_step(GST_FORMAT_BUFFERS, (guint)frames, 1.0, TRUE,
-                                FALSE))
-             ? 1
-             : 0;
+  if (gst_element_send_event(
+          v->pipeline,
+          gst_event_new_step(GST_FORMAT_BUFFERS, (guint)frames, 1.0, TRUE,
+                             FALSE))) {
+    v->stepping = 1;
+    return 1;
+  }
+  return 0;
 }
 
 double video_slot_frame_ms(const Video *v, int slot) {
@@ -577,13 +1048,16 @@ void video_stats(const Video *v, char *out, int cap) {
   unsigned long long frames = video_slot_presented(v, active);
   snprintf(out, cap,
            "active=%d probe=%.1f query=%d pos=%.1f duration_ok=%d duration="
-           "%.1f state=%d pad=%p fps=%.2f frames=%llu",
+           "%.1f state=%d fps=%.2f frames=%llu presented=%d saver=%d surface="
+           "%dx%d present_error=%s",
            active, probe, query_ok ? 1 : 0,
            position > 0 ? (double)position / GST_MSECOND : -1.0,
            duration_ok ? 1 : 0,
            duration > 0 ? (double)duration / GST_MSECOND : -1.0,
-           v->pipeline ? (int)GST_STATE(v->pipeline) : -1,
-           (void *)v->slots[active].probe_pad, fps, frames);
+           v->pipeline ? (int)GST_STATE(v->pipeline) : -1, fps, frames,
+           g_atomic_int_get(&v->presented),
+           g_atomic_int_get(&v->saver_frames), v->width, v->height,
+           v->present_error[0] ? v->present_error : "none");
 }
 
 const char *video_error(Video *v) { return v ? v->error : ""; }
@@ -601,7 +1075,7 @@ void video_set_loop(Video *v, int loop) {
 }
 
 void video_redraw(Video *v) {
-  if (!v || !v->sink) return;
-  if (GST_IS_VIDEO_OVERLAY(v->sink))
-    gst_video_overlay_expose(GST_VIDEO_OVERLAY(v->sink));
+  /* A swap chain keeps its last presented frame; DWM composes it again when
+   * the window is restacked or uncovered, so there is nothing to repaint. */
+  (void)v;
 }

@@ -1,10 +1,10 @@
-/* One video surface per display, decoded by GStreamer into Direct3D11.
+/* One decoded stream per display, presented to two surfaces.
  *
  * Playback goes through a d3d11compositor with two slots, so a cross-dissolve
- * is a GPU blend of two decoded pictures inside one swap chain. No layered
- * windows are involved: there is no second HWND to map, no alpha applied by
- * DWM to a swap chain, and therefore no frame that can appear at full opacity
- * before the dissolve starts.
+ * is a GPU blend of two decoded pictures. The composited frame is copied into
+ * a swap chain for the wallpaper window and into a DirectComposition swap chain
+ * for the saver window: same picture, same instant, one decoder. No layered
+ * windows and no per-window video sink are involved.
  */
 #ifndef VIDEO_H
 #define VIDEO_H
@@ -19,8 +19,22 @@ typedef struct Video Video;
 
 #define VIDEO_SLOTS 2
 
-Video *video_new(HWND window, char *error, int error_cap);
+/* One decoded stream for two surfaces. `desktop` is the wallpaper window that
+ * lives in the wallpaper layer; `saver` is the fullscreen window that is shown
+ * without activation. Both receive the same decoded frame, so the saver can be
+ * shown with the picture that is already on screen. Width and height are the
+ * monitor size; both swap chains use it. */
+Video *video_new(HWND desktop, HWND saver, int width, int height, char *error,
+                 int error_cap);
 void video_free(Video *v);
+/* Records that the saver window is on screen. The frame feed does not depend on
+ * it: the saver surface is kept current while hidden. */
+void video_saver_enabled(Video *v, int enabled);
+/* True once the saver surface has presented a frame, so showing its window
+ * cannot reveal an empty surface. */
+int video_saver_ready(const Video *v);
+/* Frames presented to the desktop surface since the pipeline started. */
+int video_presented(const Video *v);
 
 /* Starts slot (0 or 1) with this file. The previous file in that slot is
  * released. Slot alpha starts at 0; the caller raises it. `align` shifts the

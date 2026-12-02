@@ -11,7 +11,7 @@ use std::mem::size_of;
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{BOOL, HINSTANCE, HWND, LPARAM, RECT, SYSTEMTIME, TRUE, WPARAM};
-use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::Graphics::Dwm::{DwmFlush, DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
 };
@@ -99,14 +99,16 @@ pub fn create_saver_window(instance: HINSTANCE, class: &str, rect: MonitorRect) 
     }
 }
 
-/// Shows or hides the saver surface without activating it.
-pub fn show_saver(hwnd: HWND, rect: MonitorRect, show: bool) {
+/// Shows or hides the saver surface without activating it. Returns whether the
+/// window is on screen afterwards, so the caller can wait for the already
+/// presented frame to be composed before motion resumes.
+pub fn show_saver(hwnd: HWND, rect: MonitorRect, show: bool) -> bool {
     if hwnd.0 == 0 {
-        return;
+        return false;
     }
     unsafe {
         if show {
-            let _ = SetWindowPos(
+            return SetWindowPos(
                 hwnd,
                 HWND_TOPMOST,
                 rect.x,
@@ -114,10 +116,20 @@ pub fn show_saver(hwnd: HWND, rect: MonitorRect, show: bool) {
                 rect.w,
                 rect.h,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
+            )
+            .is_ok();
         } else if IsWindowVisible(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
+    }
+    true
+}
+
+/// Waits for the next composed frame. Used after the saver window is shown so
+/// motion is only resumed on a picture the screen already holds.
+pub fn flush_composition() {
+    unsafe {
+        let _ = DwmFlush();
     }
 }
 

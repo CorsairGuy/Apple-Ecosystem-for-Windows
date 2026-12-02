@@ -27,7 +27,17 @@ pub type ProgressCallback =
 extern "C" {
     pub fn gst_init(argc: *mut c_int, argv: *mut *mut *mut c_char);
 
-    pub fn video_new(window: *mut c_void, error: *mut c_char, cap: c_int) -> *mut VideoOpaque;
+    pub fn video_new(
+        desktop: *mut c_void,
+        saver: *mut c_void,
+        width: c_int,
+        height: c_int,
+        error: *mut c_char,
+        cap: c_int,
+    ) -> *mut VideoOpaque;
+    pub fn video_saver_enabled(video: *mut VideoOpaque, enabled: c_int);
+    pub fn video_saver_ready(video: *const VideoOpaque) -> c_int;
+    pub fn video_presented(video: *const VideoOpaque) -> c_int;
     pub fn video_free(video: *mut VideoOpaque);
     pub fn video_open(
         video: *mut VideoOpaque,
@@ -124,14 +134,20 @@ fn error_text(buffer: &[c_char]) -> String {
 }
 
 fn c_path(path: &Path) -> CString {
-    // The engine hands local items a \?\ long-path prefix; GStreamer's file
-    // source builds an invalid URI from it, so the plain path is used instead.
+    // The engine hands local items a verbatim long-path prefix, which is the
+    // four bytes `\`, `\`, `?`, `\`. GStreamer's file source builds an invalid
+    // file:// URI from it, so the plain path is passed instead. The prefix is
+    // matched byte by byte: a string literal here is easy to get wrong by one
+    // backslash, and that silently produced `file://///?/C:/...`.
     let text = path.to_string_lossy();
-    let text = text
-        .strip_prefix("\\?\\")
-        .unwrap_or(&text)
-        .to_string();
-    CString::new(text.as_bytes()).unwrap_or_default()
+    let bytes = text.as_bytes();
+    let verbatim = bytes.len() > 4
+        && bytes[0] == b'\\'
+        && bytes[1] == b'\\'
+        && bytes[2] == b'?'
+        && bytes[3] == b'\\';
+    let start = if verbatim { 4 } else { 0 };
+    CString::new(&bytes[start..]).unwrap_or_default()
 }
 
 /// The route the last successful transfer used, for the journal: a forced
@@ -149,11 +165,16 @@ pub struct Video {
 unsafe impl Send for Video {}
 
 impl Video {
-    pub fn new(window: HWND) -> Result<Video, String> {
+    /// One decoder per monitor: the wallpaper window and the saver window are
+    /// two surfaces of the same decoded frame.
+    pub fn new(window: HWND, saver: HWND, width: i32, height: i32) -> Result<Video, String> {
         let mut error = buffer(512);
         let raw = unsafe {
             video_new(
                 window.0 as *mut c_void,
+                saver.0 as *mut c_void,
+                width,
+                height,
                 error.as_mut_ptr(),
                 error.len() as c_int,
             )
@@ -162,6 +183,20 @@ impl Video {
             return Err(non_empty(error_text(&error), "no video sink available"));
         }
         Ok(Video { raw })
+    }
+
+    pub fn saver_enabled(&mut self, enabled: bool) {
+        unsafe { video_saver_enabled(self.raw, enabled as c_int) }
+    }
+
+    /// The saver surface already holds a presented frame.
+    pub fn saver_ready(&self) -> bool {
+        unsafe { video_saver_ready(self.raw) != 0 }
+    }
+
+    /// Frames presented to the desktop surface.
+    pub fn presented(&self) -> i32 {
+        unsafe { video_presented(self.raw) }
     }
 
     pub fn open(&mut self, slot: u8, path: &Path, align: bool) -> Result<(), String> {

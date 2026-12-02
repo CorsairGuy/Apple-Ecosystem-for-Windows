@@ -64,19 +64,17 @@ fn value(line: &str, key: &str) -> Option<f64> {
 }
 
 fn main() {
+    // The transition log is written only in debug mode; the measurement is
+    // built from those lines.
+    std::env::set_var("APPLE_WALLPAPER_DEBUG", "1");
     let args: Vec<String> = std::env::args().collect();
     let clip = args
         .get(1)
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("assets/test-a.mp4"));
-    // canonicalize() returns a \?\ path on Windows, which GStreamer's file
-    // source refuses; the plain absolute form is what the host expects.
+    // canonicalize() returns a verbatim long path on Windows; the host strips
+    // that prefix before building the file:// URI, so it is kept as it is.
     let clip = fs::canonicalize(&clip).unwrap_or(clip);
-    let clip = PathBuf::from(
-        clip.to_string_lossy()
-            .trim_start_matches("\\?\\")
-            .to_string(),
-    );
     let cycles: usize = args
         .get(2)
         .and_then(|value| value.parse().ok())
@@ -90,6 +88,9 @@ fn main() {
     let mut config = EngineConfig::default();
     config.item = clip.to_string_lossy().to_string();
     config.idle_seconds = 0.0;
+    // The person at the keyboard would end every saver run within 60 ms; the
+    // harness drives enter/leave itself and measures what the surfaces do.
+    config.ignore_input = true;
     config.offline = true;
     config.state_dir = state_dir.clone();
     config.cache_dir = state_dir.join("cache");
@@ -144,7 +145,7 @@ fn main() {
         entry_ms.push(entered.elapsed().as_secs_f64() * 1000.0);
         let text = read_log(&log_path);
         let line = text[shown_at..].lines().next().unwrap_or("").to_string();
-        if let Some(value) = value(&line, "preroll_ms=") {
+        if let Some(value) = value(&line, "wait_ms=") {
             preroll_ms.push(value);
         }
         let fg_after_show = foreground();
@@ -174,7 +175,9 @@ fn main() {
             );
         }
         cursor = read_log(&log_path).len();
-        std::thread::sleep(Duration::from_millis(900));
+        // The core completes its 1200 ms exit transition before it accepts a
+        // new entry; a shorter wait would measure a refused request.
+        std::thread::sleep(Duration::from_millis(1700));
     }
 
     host.stop();

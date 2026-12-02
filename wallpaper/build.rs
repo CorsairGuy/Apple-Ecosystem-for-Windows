@@ -29,7 +29,13 @@ fn main() {
     println!("cargo:rerun-if-changed=native/http.c");
     println!("cargo:rerun-if-env-changed=PKG_CONFIG_PATH");
 
-    let packages = ["gstreamer-1.0", "gstreamer-video-1.0", "glib-2.0"];
+    let packages = [
+        "gstreamer-1.0",
+        "gstreamer-app-1.0",
+        "gstreamer-video-1.0",
+        "gstreamer-d3d11-1.0",
+        "glib-2.0",
+    ];
     let mut defines: Vec<String> = Vec::new();
     let mut includes: Vec<String> = Vec::new();
     let mut lib_dirs: Vec<String> = Vec::new();
@@ -57,6 +63,10 @@ fn main() {
         .files(["native/video.c", "native/still.c", "native/http.c"])
         .include("native")
         .warnings(false)
+        // The D3D11 helpers are marked unstable in the GStreamer headers; the
+        // device and memory pools this file uses have been stable in practice
+        // since 1.22. The define only silences the header's notice.
+        .define("GST_USE_UNSTABLE_API", None)
         .flag_if_supported("-std=gnu11");
     for include in &includes {
         build.include(include);
@@ -74,6 +84,9 @@ fn main() {
         println!("cargo:rustc-link-lib=dylib={lib}");
     }
     for lib in [
+        "d3d11",
+        "dxgi",
+        "dcomp",
         "winhttp",
         "crypt32",
         "ole32",
