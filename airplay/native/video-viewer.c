@@ -27,6 +27,26 @@ static guint64 late_frames, late_over_20;
 static gint64 previous_input_us, excess_max_us;
 static guint64 previous_input_pts, excess_over_20, excess_over_50;
 static DWORD current_pid;
+/* Aggregate brightness only: never store screen pixels or frame data. */
+static GstPadProbeReturn brightness_probe(GstPad *pad, GstPadProbeInfo *info, gpointer data) {
+    (void)pad; (void)data;
+    static gint64 last = 0;
+    gint64 now = g_get_monotonic_time();
+    if (now - last < 5 * G_USEC_PER_SEC) return GST_PAD_PROBE_OK;
+    GstBuffer *buffer = GST_PAD_PROBE_INFO_BUFFER(info);
+    GstMapInfo map;
+    if (!buffer || !gst_buffer_map(buffer, &map, GST_MAP_READ)) return GST_PAD_PROBE_OK;
+    guint64 total = 0, count = 0, bright = 0;
+    for (gsize i = 0; i + 2 < map.size; i += 3072) {
+        unsigned value = ((unsigned)map.data[i] + map.data[i+1] + map.data[i+2]) / 3;
+        total += value; count++; if (value > 16) bright++;
+    }
+    fprintf(stderr, "decoded brightness_mean=%u bright_percent=%u samples=%llu\n",
+            count ? (unsigned)(total/count) : 0, count ? (unsigned)(100*bright/count) : 0,
+            (unsigned long long)count);
+    gst_buffer_unmap(buffer, &map); last = now;
+    return GST_PAD_PROBE_OK;
+}
 static BOOL CALLBACK foreground_window(HWND hwnd, LPARAM unused) {
     DWORD owner=0; (void)unused;
     GetWindowThreadProcessId(hwnd,&owner);
@@ -72,16 +92,23 @@ static void close_pipeline(void) {
 static int open_pipeline(unsigned codec) {
     const char *parser=codec==1?"h264parse":"h265parse";
     const char *media=codec==1?"video/x-h264":"video/x-h265";
+    const char *decoder=codec==1?"avdec_h264 ! videoconvert ! video/x-raw,format=RGB ! identity name=pixelprobe ! d3d11upload ! d3d11convert":"decodebin";
     gchar *description=g_strdup_printf(
         "appsrc name=frames is-live=true format=time do-timestamp=false block=true max-bytes=16777216 ! "
-        "queue max-size-buffers=8 max-size-bytes=0 max-size-time=0 ! %s ! decodebin ! "
+        "queue max-size-buffers=8 max-size-bytes=0 max-size-time=0 ! %s ! %s ! "
         "d3d11videosink name=screen sync=true async=false qos=false max-lateness=-1 "
-        "fullscreen-toggle-mode=property+alt-enter fullscreen=true force-aspect-ratio=true",parser);
+        "fullscreen-toggle-mode=property+alt-enter fullscreen=true force-aspect-ratio=true",parser,decoder);
     GError *error=NULL;
     pipeline=gst_parse_launch(description,&error);g_free(description);
     if (error) { fprintf(stderr,"pipeline: %s\n",error->message);g_error_free(error);close_pipeline();return 0; }
     source=gst_bin_get_by_name(GST_BIN(pipeline),"frames");
     sink=gst_bin_get_by_name(GST_BIN(pipeline),"screen");
+    GstElement *probe=gst_bin_get_by_name(GST_BIN(pipeline),"pixelprobe");
+    if (probe) {
+        GstPad *pad=gst_element_get_static_pad(probe,"src");
+        if (pad) { gst_pad_add_probe(pad,GST_PAD_PROBE_TYPE_BUFFER,brightness_probe,NULL,NULL); gst_object_unref(pad); }
+        gst_object_unref(probe);
+    }
     if (!source || !sink) { close_pipeline();return 0; }
     g_signal_connect(pipeline,"deep-element-added",G_CALLBACK(element_added),NULL);
     GstCaps *caps=gst_caps_new_simple(media,"stream-format",G_TYPE_STRING,"byte-stream","alignment",G_TYPE_STRING,"au",NULL);
@@ -132,6 +159,16 @@ static int parse_options(int *argc,char **argv) {
     return 1;
 }
 int main(int argc,char **argv) {
+    /* The parent intentionally starts without a console. Keep decoder and
+     * presentation diagnostics in the application's existing log directory. */
+    const char *local = getenv("LOCALAPPDATA");
+    if (local) {
+        char path[MAX_PATH];
+        if (snprintf(path, sizeof(path), "%s\\AppleEcosystem\\logs\\mirror-viewer.log", local) < (int)sizeof(path)) {
+            FILE *log = freopen(path, "a", stderr);
+            if (log) { setvbuf(stderr, NULL, _IOLBF, 0); fprintf(stderr, "\n--- viewer pid=%lu ---\n", (unsigned long)GetCurrentProcessId()); }
+        }
+    }
     if(!parse_options(&argc,argv))return 2;
     _setmode(_fileno(stdin),_O_BINARY);gst_init(&argc,&argv);started_us=g_get_monotonic_time();report_us=started_us;
     unsigned char header[20];int result=0;
