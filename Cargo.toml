@@ -9,7 +9,8 @@ rust-version = "1.75"
 publish = false
 
 [workspace.dependencies]
-wallpaper-core = { git = "https://github.com/CorsairGuy/Wallpaper", rev = "367c371" }
+# Local checkouts until these commits are pushed.
+wallpaper-core = { path = "../Wallpaper" }
 windows = { version = "0.52", features = [
   "Win32_Foundation",
   "Win32_Security",

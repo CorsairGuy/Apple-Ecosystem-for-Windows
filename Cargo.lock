@@ -99,7 +99,6 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 [[package]]
 name = "audio"
 version = "0.1.0"
-source = "git+https://github.com/CorsairGuy/AirPlay?rev=b4fd8f2a419bf578e424e3978ecff1cb6c9cd1d4#b4fd8f2a419bf578e424e3978ecff1cb6c9cd1d4"
 dependencies = [
  "cpal",
  "libloading",
@@ -109,7 +108,6 @@ dependencies = [
 [[package]]
 name = "audio_stream"
 version = "0.1.0"
-source = "git+https://github.com/CorsairGuy/AirPlay?rev=b4fd8f2a419bf578e424e3978ecff1cb6c9cd1d4#b4fd8f2a419bf578e424e3978ecff1cb6c9cd1d4"
 dependencies = [
  "audio",
  "clock",
@@ -295,12 +293,10 @@ dependencies = [
 [[package]]
 name = "clock"
 version = "0.1.0"
-source = "git+https://github.com/CorsairGuy/AirPlay?rev=b4fd8f2a419bf578e424e3978ecff1cb6c9cd1d4#b4fd8f2a419bf578e424e3978ecff1cb6c9cd1d4"
 
 [[package]]
 name = "codec"
 version = "0.1.0"
-source = "git+https://github.com/CorsairGuy/AirPlay?rev=b4fd8f2a419bf578e424e3978ecff1cb6c9cd1d4#b4fd8f2a419bf578e424e3978ecff1cb6c9cd1d4"
 dependencies = [
  "ffmpeg-next",
  "symphonia",
@@ -326,7 +322,6 @@ checksum = "c2459377285ad874054d797f3ccebf984978aa39129f6eafde5cdc8315b612f8"
 [[package]]
 name = "coordinator"
 version = "0.1.0"
-source = "git+https://github.com/CorsairGuy/AirPlay?rev=b4fd8f2a419bf578e424e3978ecff1cb6c9cd1d4#b4fd8f2a419bf578e424e3978ecff1cb6c9cd1d4"
 dependencies = [
  "anyhow",
  "rand 0.8.8",
@@ -412,7 +407,6 @@ checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 [[package]]
 name = "crypto"
 version = "0.1.0"
-source = "git+https://github.com/CorsairGuy/AirPlay?rev=b4fd8f2a419bf578e424e3978ecff1cb6c9cd1d4#b4fd8f2a419bf578e424e3978ecff1cb6c9cd1d4"
 dependencies = [
  "aes",
  "chacha20poly1305",
@@ -499,7 +493,6 @@ checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
 [[package]]
 name = "device"
 version = "0.1.0"
-source = "git+https://github.com/CorsairGuy/AirPlay?rev=b4fd8f2a419bf578e424e3978ecff1cb6c9cd1d4#b4fd8f2a419bf578e424e3978ecff1cb6c9cd1d4"
 dependencies = [
  "hex",
  "plist",
@@ -521,7 +514,6 @@ dependencies = [
 [[package]]
 name = "discovery"
 version = "0.1.0"
-source = "git+https://github.com/CorsairGuy/AirPlay?rev=b4fd8f2a419bf578e424e3978ecff1cb6c9cd1d4#b4fd8f2a419bf578e424e3978ecff1cb6c9cd1d4"
 dependencies = [
  "anyhow",
  "coordinator",
@@ -595,7 +587,6 @@ dependencies = [
 [[package]]
 name = "fairplay"
 version = "0.1.0"
-source = "git+https://github.com/CorsairGuy/AirPlay?rev=b4fd8f2a419bf578e424e3978ecff1cb6c9cd1d4#b4fd8f2a419bf578e424e3978ecff1cb6c9cd1d4"
 dependencies = [
  "thiserror 2.0.21",
 ]
@@ -794,7 +785,6 @@ dependencies = [
 [[package]]
 name = "hls"
 version = "0.1.0"
-source = "git+https://github.com/CorsairGuy/AirPlay?rev=b4fd8f2a419bf578e424e3978ecff1cb6c9cd1d4#b4fd8f2a419bf578e424e3978ecff1cb6c9cd1d4"
 dependencies = [
  "audio",
  "clock",
@@ -1000,7 +990,6 @@ dependencies = [
 [[package]]
 name = "identity"
 version = "0.1.0"
-source = "git+https://github.com/CorsairGuy/AirPlay?rev=b4fd8f2a419bf578e424e3978ecff1cb6c9cd1d4#b4fd8f2a419bf578e424e3978ecff1cb6c9cd1d4"
 dependencies = [
  "anyhow",
  "hex",
@@ -1223,7 +1212,6 @@ dependencies = [
 [[package]]
 name = "mdns"
 version = "0.1.0"
-source = "git+https://github.com/CorsairGuy/AirPlay?rev=b4fd8f2a419bf578e424e3978ecff1cb6c9cd1d4#b4fd8f2a419bf578e424e3978ecff1cb6c9cd1d4"
 dependencies = [
  "mdns-sd",
  "thiserror 2.0.21",
@@ -1247,7 +1235,6 @@ dependencies = [
 [[package]]
 name = "media"
 version = "0.1.0"
-source = "git+https://github.com/CorsairGuy/AirPlay?rev=b4fd8f2a419bf578e424e3978ecff1cb6c9cd1d4#b4fd8f2a419bf578e424e3978ecff1cb6c9cd1d4"
 dependencies = [
  "anyhow",
  "audio",
@@ -1301,7 +1288,6 @@ dependencies = [
 [[package]]
 name = "mirror"
 version = "0.1.0"
-source = "git+https://github.com/CorsairGuy/AirPlay?rev=b4fd8f2a419bf578e424e3978ecff1cb6c9cd1d4#b4fd8f2a419bf578e424e3978ecff1cb6c9cd1d4"
 dependencies = [
  "clock",
  "crypto",
@@ -1313,7 +1299,6 @@ dependencies = [
 [[package]]
 name = "mrp"
 version = "0.1.0"
-source = "git+https://github.com/CorsairGuy/AirPlay?rev=b4fd8f2a419bf578e424e3978ecff1cb6c9cd1d4#b4fd8f2a419bf578e424e3978ecff1cb6c9cd1d4"
 dependencies = [
  "hex",
  "plist",
@@ -1589,7 +1574,6 @@ checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
 [[package]]
 name = "pair"
 version = "0.1.0"
-source = "git+https://github.com/CorsairGuy/AirPlay?rev=b4fd8f2a419bf578e424e3978ecff1cb6c9cd1d4#b4fd8f2a419bf578e424e3978ecff1cb6c9cd1d4"
 dependencies = [
  "crypto",
  "ed25519-dalek",
@@ -1887,7 +1871,6 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 [[package]]
 name = "remote"
 version = "0.1.0"
-source = "git+https://github.com/CorsairGuy/AirPlay?rev=b4fd8f2a419bf578e424e3978ecff1cb6c9cd1d4#b4fd8f2a419bf578e424e3978ecff1cb6c9cd1d4"
 dependencies = [
  "anyhow",
  "coordinator",
@@ -1984,7 +1967,6 @@ dependencies = [
 [[package]]
 name = "rtp"
 version = "0.1.0"
-source = "git+https://github.com/CorsairGuy/AirPlay?rev=b4fd8f2a419bf578e424e3978ecff1cb6c9cd1d4#b4fd8f2a419bf578e424e3978ecff1cb6c9cd1d4"
 dependencies = [
  "chacha20poly1305",
 ]
@@ -1992,7 +1974,6 @@ dependencies = [
 [[package]]
 name = "rtsp"
 version = "0.1.0"
-source = "git+https://github.com/CorsairGuy/AirPlay?rev=b4fd8f2a419bf578e424e3978ecff1cb6c9cd1d4#b4fd8f2a419bf578e424e3978ecff1cb6c9cd1d4"
 dependencies = [
  "plist",
  "thiserror 2.0.21",
@@ -2001,7 +1982,6 @@ dependencies = [
 [[package]]
 name = "runtime"
 version = "0.1.0"
-source = "git+https://github.com/CorsairGuy/AirPlay?rev=b4fd8f2a419bf578e424e3978ecff1cb6c9cd1d4#b4fd8f2a419bf578e424e3978ecff1cb6c9cd1d4"
 dependencies = [
  "anyhow",
  "audio_stream",
@@ -2165,7 +2145,6 @@ dependencies = [
 [[package]]
 name = "sessions"
 version = "0.1.0"
-source = "git+https://github.com/CorsairGuy/AirPlay?rev=b4fd8f2a419bf578e424e3978ecff1cb6c9cd1d4#b4fd8f2a419bf578e424e3978ecff1cb6c9cd1d4"
 dependencies = [
  "anyhow",
  "audio_stream",
@@ -2535,7 +2514,6 @@ dependencies = [
 [[package]]
 name = "timesync"
 version = "0.1.0"
-source = "git+https://github.com/CorsairGuy/AirPlay?rev=b4fd8f2a419bf578e424e3978ecff1cb6c9cd1d4#b4fd8f2a419bf578e424e3978ecff1cb6c9cd1d4"
 dependencies = [
  "clock",
  "libc",
@@ -2852,7 +2830,6 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 [[package]]
 name = "video"
 version = "0.1.0"
-source = "git+https://github.com/CorsairGuy/AirPlay?rev=b4fd8f2a419bf578e424e3978ecff1cb6c9cd1d4#b4fd8f2a419bf578e424e3978ecff1cb6c9cd1d4"
 dependencies = [
  "clock",
  "codec",
@@ -2884,7 +2861,6 @@ dependencies = [
 [[package]]
 name = "wallpaper-core"
 version = "0.1.0"
-source = "git+https://github.com/CorsairGuy/Wallpaper?rev=367c371#367c371ddd2afc0ef1bdd435764d9cd33f21e087"
 dependencies = [
  "serde",
  "serde_json",

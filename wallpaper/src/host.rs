@@ -735,6 +735,10 @@ struct Host {
     saver_active: HANDLE,
     host_ready: HANDLE,
     since_maintain: Instant,
+    /// The transition's last frame has landed; heavy surface maintenance is
+    /// deferred until the desktop has settled, like the host agent defers
+    /// desktop-effects calculations until its 2 s animation completes.
+    transition_until: Option<Instant>,
     /// When the last pace tick ran.
     last_tick: Instant,
     /// Last download failure already reported, so a broken clip is not logged
@@ -825,6 +829,7 @@ impl Host {
             saver_active,
             host_ready,
             since_maintain: Instant::now(),
+            transition_until: None,
             last_tick: Instant::now(),
             last_download_log: String::new(),
             saver_pending: false,
@@ -1171,6 +1176,10 @@ impl Host {
                         surface.alpha[slot as usize] = alpha;
                         // The core's crossfade mixes on top of the layer fade.
                         surface.push_alpha();
+                        if alpha >= 0.999 {
+                            self.transition_until =
+                                Some(Instant::now() + Duration::from_secs(5));
+                        }
                     }
                 }
                 Command::Seek { position_ms } => {
@@ -1461,6 +1470,12 @@ impl Host {
 
     /// Explorer restarts destroy the child windows; displays come and go.
     fn maintain(&mut self, config: &EngineConfig) -> Option<String> {
+        if let Some(until) = self.transition_until {
+            if Instant::now() < until {
+                return None;
+            }
+            self.transition_until = None;
+        }
         if self.since_maintain.elapsed() < Duration::from_millis(1500) {
             return None;
         }

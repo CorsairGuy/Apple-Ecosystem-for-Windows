@@ -1,7 +1,7 @@
 //! The receiver profile and its lifetime.
 //!
 //! The working profile is fixed here, not in the settings UI: name `DEXP`,
-//! model `OLED55C4RLA.DRUQLJP`, features `0x8300527FFEE7`, accessory type 1,
+//! model `OLED55C4RLA.DRUQLJP`, features `0x8100527FFEE7`, accessory type 1,
 //! PIN 1111, source version 550.10. That combination is what produced the TV
 //! icon and working mirroring on the iPhone; changing it needs a deliberate
 //! experiment, not a settings slider.
@@ -18,7 +18,12 @@ use super::player;
 use super::video as windows_video;
 
 pub const MODEL: &str = "OLED55C4RLA.DRUQLJP";
-pub const FEATURES: u64 = 0x8300527F_FEE7;
+/// The TV profile as observed on the real panel, including PTP (bit 41).
+pub const DEXP_FEATURES: u64 = 0x8300527F_FEE7;
+/// PTP is cleared because this profile does not configure a PTP listener: the
+/// sender must fall back to NTP instead of waiting for a clock that will not
+/// answer. Buffered audio (bit 40) stays: the receiver implements type 103.
+pub const FEATURES: u64 = DEXP_FEATURES & !(1 << 41);
 pub const ACCESSORY_TYPE: u64 = 1;
 pub const STATUS_FLAGS: u32 = 4;
 pub const SOURCE_VERSION: &str = "550.10";
