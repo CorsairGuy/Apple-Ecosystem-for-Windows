@@ -44,6 +44,15 @@ impl Viewer {
             Ok(mut child) => {
                 let input = child.stdin.take();
                 tracing::info!(pid = child.id(), "mirroring viewer opened");
+                super::wire::emit(
+                    "win",
+                    "app.viewer",
+                    None,
+                    &[
+                        ("state", super::wire::Val::str("spawned")),
+                        ("pid", super::wire::Val::U64(child.id() as u64)),
+                    ],
+                );
                 Viewer {
                     input,
                     child: Some(child),
@@ -51,6 +60,7 @@ impl Viewer {
             }
             Err(error) => {
                 tracing::error!(%error, "cannot start the mirroring viewer");
+                super::wire::lifecycle("video-viewer", "failed");
                 Viewer {
                     input: None,
                     child: None,

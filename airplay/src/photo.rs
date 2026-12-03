@@ -131,12 +131,14 @@ impl State {
         match command.spawn() {
             Ok(mut child) => {
                 tracing::info!(pid = child.id(), "photo viewer opened");
+                super::wire::lifecycle("photo-viewer", "spawned");
                 self.input = child.stdin.take();
                 self.child = Some(child);
                 true
             }
             Err(error) => {
                 tracing::warn!(%error, "cannot start the photo viewer");
+                super::wire::lifecycle("photo-viewer", "failed");
                 false
             }
         }

@@ -124,6 +124,19 @@ impl AirplayHandle {
             model = MODEL,
             "AirPlay receiver started"
         );
+        super::wire::emit(
+            "win",
+            "app.receiver",
+            None,
+            &[
+                ("state", super::wire::Val::str("started")),
+                ("port", super::wire::Val::U64(config.port as u64)),
+                ("model", super::wire::Val::str(MODEL)),
+                ("features", super::wire::Val::str(format!("{FEATURES:#x}"))),
+                ("status_flags", super::wire::Val::U64(STATUS_FLAGS as u64)),
+                ("srcvers", super::wire::Val::str(SOURCE_VERSION)),
+            ],
+        );
         Ok(AirplayHandle {
             runtime,
             receiver: Some(receiver),
@@ -141,6 +154,7 @@ impl AirplayHandle {
         if let Some(receiver) = self.receiver.take() {
             self.runtime.block_on(receiver.stop());
             tracing::info!("AirPlay receiver stopped");
+            super::wire::lifecycle("receiver", "stopped");
         }
     }
 }

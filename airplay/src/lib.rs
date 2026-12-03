@@ -9,3 +9,4 @@ pub mod photo;
 pub mod player;
 pub mod receiver;
 pub mod video;
+pub mod wire;
