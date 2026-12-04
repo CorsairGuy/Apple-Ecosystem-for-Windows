@@ -899,13 +899,15 @@ void overlay_show(HWND hwnd, int show) {
   if (!o) return;
   if (show) {
     refresh(o, 1);
-    if (!context_enabled(o)) {
-      ShowWindow(hwnd, SW_HIDE);
-      o->visible = 0;
-      return;
-    }
     o->visible = 1;
     o->started = 0;
+    if (!context_enabled(o)) {
+      ShowWindow(hwnd, SW_HIDE);
+      /* Keep polling so enabling a layer later revives the overlay without
+       * re-entering the saver or reopening the video. */
+      SetTimer(hwnd, 1, 350, NULL);
+      return;
+    }
     follow_owner(o);
     SetWindowPos(hwnd, HWND_TOP, o->x, o->y, o->w, o->h,
                  SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
