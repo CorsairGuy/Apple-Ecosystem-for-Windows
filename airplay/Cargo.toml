@@ -11,15 +11,14 @@ name = "apple_airplay"
 path = "src/lib.rs"
 
 [dependencies]
-# Local checkout until the core commit is pushed.
-runtime = { path = "../../airplay-repo/runtime", features = ["mirroring", "hls"] }
-media = { path = "../../airplay-repo/services/media" }
-sessions = { path = "../../airplay-repo/services/sessions" }
-device = { path = "../../airplay-repo/crates/device" }
-audio_stream = { path = "../../airplay-repo/crates/audio_stream" }
-mirror = { path = "../../airplay-repo/crates/mirror" }
-video = { path = "../../airplay-repo/crates/video" }
-hls = { path = "../../airplay-repo/crates/hls" }
+runtime = { git = "https://github.com/CorsairGuy/AirPlay", rev = "aee4aca", features = ["mirroring", "hls"] }
+media = { git = "https://github.com/CorsairGuy/AirPlay", rev = "aee4aca" }
+sessions = { git = "https://github.com/CorsairGuy/AirPlay", rev = "aee4aca" }
+device = { git = "https://github.com/CorsairGuy/AirPlay", rev = "aee4aca" }
+audio_stream = { git = "https://github.com/CorsairGuy/AirPlay", rev = "aee4aca" }
+mirror = { git = "https://github.com/CorsairGuy/AirPlay", rev = "aee4aca" }
+video = { git = "https://github.com/CorsairGuy/AirPlay", rev = "aee4aca" }
+hls = { git = "https://github.com/CorsairGuy/AirPlay", rev = "aee4aca" }
 plist = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "time", "signal"] }
 tracing = "0.1"
