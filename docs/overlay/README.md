@@ -56,6 +56,12 @@ Each changed character rolls vertically inside a clipped time line with a
 short three-sample motion exposure. The default 560 ms is adjustable; it is an
 approximation, not a confirmed Apple duration.
 
+An optional licensed font can be loaded privately (never installed in the
+system) from `clock-font.ttf` or `clock-font.otf` beside `overlay.ini`, or from
+the path in `APPLE_OVERLAY_FONT`. It is used for the date and metadata only;
+the large digits remain the built-in paths so the clock does not depend on a
+redistributed font.
+
 ## Preview assets
 
 - `clock-comparison.png` — the supplied reference (left) and a render of the

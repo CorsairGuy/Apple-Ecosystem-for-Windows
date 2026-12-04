@@ -63,13 +63,93 @@ typedef struct Overlay {
 
 static ULONG_PTR gdiplus_token;
 static int gdiplus_ready;
+static wchar_t private_face[LF_FACESIZE];
+static void *private_font_data;
+static GpFontCollection *private_fonts;
+
+static void copy_wide(wchar_t *dst, size_t cap, const wchar_t *src);
+static void app_path(wchar_t *out, size_t cap, const wchar_t *leaf);
+
+static void *read_file_bytes(const wchar_t *path, DWORD *size_out) {
+  HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                            FILE_ATTRIBUTE_NORMAL, NULL);
+  if (file == INVALID_HANDLE_VALUE) return NULL;
+  LARGE_INTEGER size;
+  if (!GetFileSizeEx(file, &size) || size.QuadPart <= 0 || size.QuadPart > 8 * 1024 * 1024) {
+    CloseHandle(file);
+    return NULL;
+  }
+  DWORD bytes = (DWORD)size.QuadPart;
+  void *data = malloc(bytes);
+  DWORD read = 0;
+  if (!data || !ReadFile(file, data, bytes, &read, NULL) || read != bytes) {
+    free(data);
+    CloseHandle(file);
+    return NULL;
+  }
+  CloseHandle(file);
+  if (size_out) *size_out = bytes;
+  return data;
+}
+
+/* Optional private font for the date and track metadata. It is read from the
+ * app data folder and kept in this process; nothing is installed system-wide.
+ * The large clock digits never use it: they remain the paths below. */
+static void load_private_font(void) {
+  if (private_fonts) return;
+  wchar_t path[MAX_PATH * 2] = {0};
+  const wchar_t *override = _wgetenv(L"APPLE_OVERLAY_FONT");
+  if (override && *override) {
+    copy_wide(path, MAX_PATH * 2, override);
+  } else {
+    app_path(path, MAX_PATH * 2, L"wallpaper\\clock-font.ttf");
+  }
+  DWORD bytes = 0;
+  void *data = read_file_bytes(path, &bytes);
+  if (!data && !override) {
+    app_path(path, MAX_PATH * 2, L"wallpaper\\clock-font.otf");
+    data = read_file_bytes(path, &bytes);
+  }
+  if (!data) return;
+  if (GdipNewPrivateFontCollection(&private_fonts) != Ok || !private_fonts) {
+    free(data);
+    private_fonts = NULL;
+    return;
+  }
+  if (GdipPrivateAddMemoryFont(private_fonts, data, (INT)bytes) != Ok) {
+    GdipDeletePrivateFontCollection(&private_fonts);
+    free(data);
+    return;
+  }
+  INT count = 0;
+  if (GdipGetFontCollectionFamilyCount(private_fonts, &count) != Ok || count < 1) {
+    GdipDeletePrivateFontCollection(&private_fonts);
+    free(data);
+    return;
+  }
+  GpFontFamily *families[1] = {0};
+  INT found = 0;
+  if (GdipGetFontCollectionFamilyList(private_fonts, 1, families, &found) != Ok || found < 1 ||
+      !families[0]) {
+    GdipDeletePrivateFontCollection(&private_fonts);
+    free(data);
+    return;
+  }
+  GpFontFamily *family = families[0];
+  if (GdipGetFamilyName(family, private_face, LANG_NEUTRAL) != Ok) private_face[0] = 0;
+  GdipDeleteFontFamily(family);
+  private_font_data = data;
+}
 
 static void ensure_gdiplus(void) {
   if (gdiplus_ready) return;
   GdiplusStartupInput input;
   memset(&input, 0, sizeof input);
   input.GdiplusVersion = 1;
-  if (GdiplusStartup(&gdiplus_token, &input, NULL) == Ok) gdiplus_ready = 1;
+  if (GdiplusStartup(&gdiplus_token, &input, NULL) == Ok) {
+    gdiplus_ready = 1;
+    load_private_font();
+  }
 }
 
 static void copy_wide(wchar_t *dst, size_t cap, const wchar_t *src) {
@@ -338,6 +418,7 @@ static void draw_text(GpGraphics *g, const wchar_t *text, const wchar_t *face, f
   GpFont *font = NULL;
   GpStringFormat *format = NULL;
   GpBrush *brush = NULL;
+  if (private_face[0] && !_wcsicmp(face, L"Segoe UI")) face = private_face;
   if (GdipCreateFontFamilyFromName(face, NULL, &family) != Ok || !family) {
     if (GdipCreateFontFamilyFromName(L"Segoe UI", NULL, &family) != Ok || !family) return;
   }
