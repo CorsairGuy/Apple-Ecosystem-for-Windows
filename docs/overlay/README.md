@@ -77,6 +77,9 @@ live layered window on a physical monitor.
 - `airplay/native/build.sh` rebuilt `video-viewer.exe`, `dexp-gst-player.exe`
   and `photo-viewer.exe` with the overlay and GDI+.
 - `overlay.c` was compiled with GCC and rendered to DIB for the assets above.
+- A 700 ms offscreen layered-window harness reported `visible=1` and an
+  unchanged foreground window while the overlay was shown.
+- `apple-ecosystem --airplay-self-test` reported `AIRPLAY SELF-TEST ok`.
 
 Not verified in this run: a live layered window on real monitors, mixed DPI,
 resolution changes, focus retention, actual saver/video synchronization,
