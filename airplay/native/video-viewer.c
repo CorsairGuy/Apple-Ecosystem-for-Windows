@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <io.h>
 #include <windows.h>
+#include "overlay.h"
 
 static uint32_t le32(const unsigned char *p) {
     return (uint32_t)p[0]|((uint32_t)p[1]<<8)|((uint32_t)p[2]<<16)|((uint32_t)p[3]<<24);
@@ -27,6 +28,7 @@ static guint64 late_frames, late_over_20;
 static gint64 previous_input_us, excess_max_us;
 static guint64 previous_input_pts, excess_over_20, excess_over_50;
 static DWORD current_pid;
+static HWND mirror_window, overlay_window;
 /* Aggregate brightness only: never store screen pixels or frame data. */
 static GstPadProbeReturn brightness_probe(GstPad *pad, GstPadProbeInfo *info, gpointer data) {
     (void)pad; (void)data;
@@ -53,6 +55,7 @@ static BOOL CALLBACK foreground_window(HWND hwnd, LPARAM unused) {
     if (owner!=current_pid || !IsWindowVisible(hwnd) || GetWindow(hwnd,GW_OWNER)) return TRUE;
     SetWindowPos(hwnd,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_SHOWWINDOW);
     ShowWindow(hwnd,SW_SHOWMAXIMIZED);
+    mirror_window=hwnd;
     HWND foreground=GetForegroundWindow();
     DWORD current=GetCurrentThreadId();
     DWORD target=GetWindowThreadProcessId(hwnd,NULL);
@@ -73,6 +76,23 @@ static DWORD WINAPI activate_window(LPVOID unused) {
         if (!EnumWindows(foreground_window,0)) break;
         Sleep(100);
     }
+    /* The overlay is created by this thread so its timer messages are
+     * dispatched here for the life of the video window. */
+    if (mirror_window && !overlay_window) {
+        RECT client; GetClientRect(mirror_window,&client);
+        POINT origin={0,0}; ClientToScreen(mirror_window,&origin);
+        overlay_window=overlay_create(mirror_window,origin.x,origin.y,
+            client.right-client.left,client.bottom-client.top,OVERLAY_MIRROR);
+        if (overlay_window) overlay_show(overlay_window,1);
+    }
+    while (overlay_window) {
+        MSG message;
+        while (PeekMessageW(&message,NULL,0,0,PM_REMOVE)) {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+        Sleep(20);
+    }
     return 0;
 }
 static void element_added(GstBin *bin, GstBin *sub, GstElement *element, gpointer data) {
@@ -82,6 +102,8 @@ static void element_added(GstBin *bin, GstBin *sub, GstElement *element, gpointe
 }
 
 static void close_pipeline(void) {
+    if(overlay_window) { PostMessageW(overlay_window,WM_CLOSE,0,0); overlay_window=NULL; }
+    mirror_window=NULL;
     if (!pipeline) return;
     gst_element_set_state(pipeline,GST_STATE_NULL);
     if (source) gst_object_unref(source);

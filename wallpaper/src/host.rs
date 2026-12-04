@@ -16,22 +16,13 @@ use wallpaper_core::control::ControlCommand;
 use wallpaper_core::engine::{Command, Engine, EngineConfig, Event, HostState, Layer, SAVER_EASE_MS};
 
 extern "C" {
-    fn clock_create(owner: isize, x: i32, y: i32, width: i32, height: i32) -> isize;
-    fn clock_show(hwnd: isize, show: i32);
-    fn clock_destroy(hwnd: isize);
+    fn overlay_create(owner: isize, x: i32, y: i32, width: i32, height: i32, context: i32) -> isize;
+    fn overlay_show(hwnd: isize, show: i32);
+    fn overlay_destroy(hwnd: isize);
 }
 
-fn load_clock_font() {
-    static FONT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    FONT.get_or_init(|| {
-        static DATA: &[u8] = include_bytes!("../assets/Inter.ttf");
-        let mut count = 0u32;
-        let handle = unsafe { windows::Win32::Graphics::Gdi::AddFontMemResourceEx(
-            DATA.as_ptr().cast(), DATA.len() as u32, None, &mut count,
-        ) };
-        handle.0 as usize
-    });
-}
+/// `overlay.h` context for the saver surface.
+const OVERLAY_SAVER: i32 = 1;
 use wallpaper_core::monitor::MonitorRect;
 use wallpaper_core::status::EngineStatus;
 
@@ -484,8 +475,9 @@ impl Surface {
         } else {
             HWND(0)
         };
-        load_clock_font();
-        let clock = HWND(unsafe { clock_create(saver.0, rect.x, rect.y, rect.w, rect.h) });
+        let clock = HWND(unsafe {
+            overlay_create(saver.0, rect.x, rect.y, rect.w, rect.h, OVERLAY_SAVER)
+        });
         // One decoder for both surfaces: the desktop window and the saver
         // window present the same decoded frame, so the saver is never ahead
         // of or behind the wallpaper.
@@ -631,7 +623,7 @@ impl Surface {
             return;
         }
         self.saver_shown = true;
-        unsafe { clock_show(self.clock.0, 1); }
+        unsafe { overlay_show(self.clock.0, 1); }
         if let Some(video) = &mut self.video {
             video.saver_enabled(true);
         }
@@ -655,7 +647,7 @@ impl Surface {
         }
         desktop::show_saver(self.saver, self.rect, true);
         self.saver_shown = true;
-        unsafe { clock_show(self.clock.0, 1); }
+        unsafe { overlay_show(self.clock.0, 1); }
     }
 
     /// Hides the saver. Nothing is reparented and the wallpaper window keeps
@@ -668,7 +660,7 @@ impl Surface {
             .map(|video| video.frame_ms())
             .filter(|at| *at > 0.0);
         if self.saver_shown {
-            unsafe { clock_show(self.clock.0, 0); }
+            unsafe { overlay_show(self.clock.0, 0); }
             desktop::show_saver(self.saver, self.rect, false);
             self.saver_shown = false;
         }
@@ -1526,7 +1518,7 @@ impl Host {
             surface.video = None;
             surface.still = None;
             surface.saver_still = None;
-            unsafe { clock_destroy(surface.clock.0); }
+            unsafe { overlay_destroy(surface.clock.0); }
             desktop::destroy(surface.saver);
             desktop::destroy(surface.hwnd);
         }
@@ -1593,7 +1585,7 @@ impl Host {
             surface.video = None;
             surface.still = None;
             surface.saver_still = None;
-            unsafe { clock_destroy(surface.clock.0); }
+            unsafe { overlay_destroy(surface.clock.0); }
             desktop::destroy(surface.saver);
             desktop::destroy(surface.hwnd);
         }

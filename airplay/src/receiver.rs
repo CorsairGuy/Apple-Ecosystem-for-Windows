@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use runtime::lifecycle::receiver as serve;
 
+use super::now_playing::NowPlaying;
 use super::photo::PhotoSink;
 use super::player;
 use super::video as windows_video;
@@ -61,6 +62,7 @@ pub fn default_state_dir() -> PathBuf {
 pub struct AirplayHandle {
     runtime: tokio::runtime::Runtime,
     receiver: Option<runtime::AirPlay>,
+    now_playing: Arc<NowPlaying>,
 }
 
 impl AirplayHandle {
@@ -80,6 +82,9 @@ impl AirplayHandle {
 
         let mirror = windows_video::viewer_factory(viewer)?;
         let external = player::external_options(player, &config.audio_device);
+        let now_playing = Arc::new(NowPlaying::new(crate::now_playing::overlay_directory(
+            &config.state_dir,
+        )));
         let options = serve::Options {
             name: config.name.clone(),
             port: config.port,
@@ -112,7 +117,7 @@ impl AirplayHandle {
             ownership: Default::default(),
             remote: Default::default(),
             mrp: serve::Mrp::Off,
-            events: Arc::new(media::events::NoEvents),
+            events: now_playing.clone(),
             volume_range_db: 30.0,
             apply_volume: true,
             source_version: SOURCE_VERSION.to_string(),
@@ -145,6 +150,7 @@ impl AirplayHandle {
         Ok(AirplayHandle {
             runtime,
             receiver: Some(receiver),
+            now_playing,
         })
     }
 
@@ -158,6 +164,7 @@ impl AirplayHandle {
     pub fn stop(&mut self) {
         if let Some(receiver) = self.receiver.take() {
             self.runtime.block_on(receiver.stop());
+            self.now_playing.clear();
             tracing::info!("AirPlay receiver stopped");
             super::wire::lifecycle("receiver", "stopped");
         }

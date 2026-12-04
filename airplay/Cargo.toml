@@ -11,14 +11,14 @@ name = "apple_airplay"
 path = "src/lib.rs"
 
 [dependencies]
-runtime = { git = "https://github.com/CorsairGuy/AirPlay", rev = "aee4aca", features = ["mirroring", "hls"] }
-media = { git = "https://github.com/CorsairGuy/AirPlay", rev = "aee4aca" }
-sessions = { git = "https://github.com/CorsairGuy/AirPlay", rev = "aee4aca" }
-device = { git = "https://github.com/CorsairGuy/AirPlay", rev = "aee4aca" }
-audio_stream = { git = "https://github.com/CorsairGuy/AirPlay", rev = "aee4aca" }
-mirror = { git = "https://github.com/CorsairGuy/AirPlay", rev = "aee4aca" }
-video = { git = "https://github.com/CorsairGuy/AirPlay", rev = "aee4aca" }
-hls = { git = "https://github.com/CorsairGuy/AirPlay", rev = "aee4aca" }
+runtime = { git = "https://github.com/CorsairGuy/AirPlay", rev = "7b55b2f", features = ["mirroring", "hls"] }
+media = { git = "https://github.com/CorsairGuy/AirPlay", rev = "7b55b2f" }
+sessions = { git = "https://github.com/CorsairGuy/AirPlay", rev = "7b55b2f" }
+device = { git = "https://github.com/CorsairGuy/AirPlay", rev = "7b55b2f" }
+audio_stream = { git = "https://github.com/CorsairGuy/AirPlay", rev = "7b55b2f" }
+mirror = { git = "https://github.com/CorsairGuy/AirPlay", rev = "7b55b2f" }
+video = { git = "https://github.com/CorsairGuy/AirPlay", rev = "7b55b2f" }
+hls = { git = "https://github.com/CorsairGuy/AirPlay", rev = "7b55b2f" }
 plist = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "time", "signal"] }
 tracing = "0.1"

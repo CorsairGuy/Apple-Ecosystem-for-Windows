@@ -33,6 +33,22 @@ pub struct Config {
     pub airplay_name: String,
     pub airplay_port: u16,
     pub airplay_audio: String,
+    /// Shared visual layers. They are also written to `overlay.ini`, which the
+    /// saver and the separate AirPlay/HLS processes read.
+    pub overlay_clock: bool,
+    pub overlay_date: bool,
+    pub overlay_music: bool,
+    pub overlay_progress: bool,
+    pub overlay_saver: bool,
+    pub overlay_mirroring: bool,
+    pub overlay_player: bool,
+    /// -1 follows the locale, 0 forces 12-hour, 1 forces 24-hour.
+    pub overlay_hour24: i32,
+    pub overlay_locale: String,
+    /// Minutes east of UTC; `None` follows the system time zone.
+    pub overlay_timezone_minutes: Option<i32>,
+    pub overlay_transition_ms: i32,
+    pub overlay_opacity: i32,
 }
 
 impl Default for Config {
@@ -54,6 +70,18 @@ impl Default for Config {
             airplay_name: "DEXP".to_string(),
             airplay_port: 7123,
             airplay_audio: "default".to_string(),
+            overlay_clock: true,
+            overlay_date: true,
+            overlay_music: true,
+            overlay_progress: true,
+            overlay_saver: true,
+            overlay_mirroring: true,
+            overlay_player: true,
+            overlay_hour24: -1,
+            overlay_locale: String::new(),
+            overlay_timezone_minutes: None,
+            overlay_transition_ms: 560,
+            overlay_opacity: 245,
         }
     }
 }
@@ -118,6 +146,35 @@ impl Config {
                 }
                 "airplay_port" => config.airplay_port = value.parse().unwrap_or(config.airplay_port),
                 "airplay_audio" => config.airplay_audio = value.to_string(),
+                "overlay_clock" => config.overlay_clock = truthy(value),
+                "overlay_date" => config.overlay_date = truthy(value),
+                "overlay_music" => config.overlay_music = truthy(value),
+                "overlay_progress" => config.overlay_progress = truthy(value),
+                "overlay_saver" => config.overlay_saver = truthy(value),
+                "overlay_mirroring" => config.overlay_mirroring = truthy(value),
+                "overlay_player" => config.overlay_player = truthy(value),
+                "overlay_hour24" => {
+                    config.overlay_hour24 = match value.to_ascii_lowercase().as_str() {
+                        "auto" => -1,
+                        "12" => 0,
+                        "24" => 1,
+                        _ => value.parse().unwrap_or(config.overlay_hour24),
+                    }
+                }
+                "overlay_locale" => config.overlay_locale = value.to_string(),
+                "overlay_timezone_minutes" => {
+                    config.overlay_timezone_minutes = if value.eq_ignore_ascii_case("auto") {
+                        None
+                    } else {
+                        value.parse().ok()
+                    }
+                }
+                "overlay_transition_ms" => {
+                    config.overlay_transition_ms = value.parse().unwrap_or(config.overlay_transition_ms)
+                }
+                "overlay_opacity" => {
+                    config.overlay_opacity = value.parse().unwrap_or(config.overlay_opacity)
+                }
                 _ => {}
             }
         }
@@ -148,7 +205,19 @@ impl Config {
              airplay_enabled={}\n\
              airplay_name={}\n\
              airplay_port={}\n\
-             airplay_audio={}\n",
+             airplay_audio={}\n\
+             overlay_clock={}\n\
+             overlay_date={}\n\
+             overlay_music={}\n\
+             overlay_progress={}\n\
+             overlay_saver={}\n\
+             overlay_mirroring={}\n\
+             overlay_player={}\n\
+             overlay_hour24={}\n\
+             overlay_locale={}\n\
+             overlay_timezone_minutes={}\n\
+             overlay_transition_ms={}\n\
+             overlay_opacity={}\n",
             self.item,
             self.saver_item,
             self.mode,
@@ -165,8 +234,56 @@ impl Config {
             self.airplay_name,
             self.airplay_port,
             self.airplay_audio,
+            self.overlay_clock as i32,
+            self.overlay_date as i32,
+            self.overlay_music as i32,
+            self.overlay_progress as i32,
+            self.overlay_saver as i32,
+            self.overlay_mirroring as i32,
+            self.overlay_player as i32,
+            self.overlay_hour24,
+            self.overlay_locale,
+            self.overlay_timezone_minutes
+                .map(|minutes| minutes.to_string())
+                .unwrap_or_else(|| "auto".to_string()),
+            self.overlay_transition_ms,
+            self.overlay_opacity,
         );
-        fs::write(path, text)
+        fs::write(path, text)?;
+        fs::write(path.with_file_name("overlay.ini"), self.overlay_ini())
+    }
+
+    /// The file read by `wallpaper/native/overlay.c`. It contains appearance
+    /// only; now-playing data is published separately by the receiver.
+    pub fn overlay_ini(&self) -> String {
+        format!(
+            "clock={}\n\
+             date={}\n\
+             music={}\n\
+             progress={}\n\
+             on_saver={}\n\
+             on_mirroring={}\n\
+             on_player={}\n\
+             hour24={}\n\
+             locale={}\n\
+             timezone_minutes={}\n\
+             transition_ms={}\n\
+             opacity={}\n",
+            self.overlay_clock as i32,
+            self.overlay_date as i32,
+            self.overlay_music as i32,
+            self.overlay_progress as i32,
+            self.overlay_saver as i32,
+            self.overlay_mirroring as i32,
+            self.overlay_player as i32,
+            self.overlay_hour24,
+            self.overlay_locale,
+            self.overlay_timezone_minutes
+                .map(|minutes| minutes.to_string())
+                .unwrap_or_else(|| "auto".to_string()),
+            self.overlay_transition_ms,
+            self.overlay_opacity,
+        )
     }
 
     pub fn engine(&self) -> EngineConfig {
@@ -248,6 +365,10 @@ mod tests {
         config.prefetch = 3;
         config.primary_only = true;
         config.offline = true;
+        config.overlay_clock = false;
+        config.overlay_music = false;
+        config.overlay_hour24 = 1;
+        config.overlay_timezone_minutes = Some(180);
 
         config.save(&path).expect("save");
         let loaded = Config::load(&path);
@@ -261,6 +382,13 @@ mod tests {
         assert_eq!(loaded.prefetch, 3);
         assert!(loaded.primary_only);
         assert!(loaded.offline);
+        assert!(!loaded.overlay_clock);
+        assert!(!loaded.overlay_music);
+        assert_eq!(loaded.overlay_hour24, 1);
+        assert_eq!(loaded.overlay_timezone_minutes, Some(180));
+        let overlay = fs::read_to_string(directory.join("overlay.ini")).expect("overlay.ini");
+        assert!(overlay.contains("clock=0"));
+        assert!(overlay.contains("timezone_minutes=180"));
         let _ = fs::remove_dir_all(&directory);
     }
 

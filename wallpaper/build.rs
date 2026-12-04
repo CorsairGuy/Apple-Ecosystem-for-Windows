@@ -27,7 +27,8 @@ fn main() {
     println!("cargo:rerun-if-changed=native/video.c");
     println!("cargo:rerun-if-changed=native/still.c");
     println!("cargo:rerun-if-changed=native/http.c");
-    println!("cargo:rerun-if-changed=native/clock.c");
+    println!("cargo:rerun-if-changed=native/overlay.c");
+    println!("cargo:rerun-if-changed=native/overlay.h");
     println!("cargo:rerun-if-env-changed=PKG_CONFIG_PATH");
 
     let packages = [
@@ -61,7 +62,7 @@ fn main() {
 
     let mut build = cc::Build::new();
     build
-        .files(["native/video.c", "native/still.c", "native/http.c", "native/clock.c"])
+        .files(["native/video.c", "native/still.c", "native/http.c", "native/overlay.c"])
         .include("native")
         .warnings(false)
         // The D3D11 helpers are marked unstable in the GStreamer headers; the
@@ -95,6 +96,7 @@ fn main() {
         "windowscodecs",
         "gdi32",
         "msimg32",
+        "gdiplus",
         "user32",
         "dwmapi",
         "wtsapi32",

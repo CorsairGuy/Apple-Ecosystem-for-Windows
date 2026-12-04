@@ -26,6 +26,8 @@ pub fn viewer_factory(program: PathBuf) -> Result<VideoSinkFactory, String> {
 struct Viewer {
     input: Option<ChildStdin>,
     child: Option<Child>,
+    /// NAL length field declared by this sender's avcC/hvcC.
+    nal_length_size: usize,
 }
 
 impl Viewer {
@@ -56,6 +58,7 @@ impl Viewer {
                 Viewer {
                     input,
                     child: Some(child),
+                    nal_length_size: 4,
                 }
             }
             Err(error) => {
@@ -64,6 +67,7 @@ impl Viewer {
                 Viewer {
                     input: None,
                     child: None,
+                    nal_length_size: 4,
                 }
             }
         }
@@ -104,7 +108,21 @@ impl Viewer {
 impl VideoSink for Viewer {
     fn config(&mut self, codec: Codec, record: &[u8]) {
         // The viewer opens its pipeline from the first config packet; the
-        // sender repeats parameter sets on resolution changes.
+        // sender repeats parameter sets on resolution changes. The declared
+        // length size is sender-specific; it must travel with the config.
+        if let Some(info) = mirror::config_info(codec, record) {
+            self.nal_length_size = usize::from(info.nal_length_size);
+            tracing::info!(
+                ?codec,
+                profile = info.profile,
+                level = info.level,
+                nal_length_size = info.nal_length_size,
+                parameter_sets = info.parameter_sets,
+                "mirroring video config"
+            );
+        } else {
+            tracing::warn!(?codec, len = record.len(), "mirroring config not parsed");
+        }
         let Some(data) = mirror::parameter_sets(codec, record) else {
             return;
         };
@@ -119,8 +137,17 @@ impl VideoSink for Viewer {
     }
 
     fn frame(&mut self, pts_ns: u64, nals: &[u8]) {
-        let mut data = nals.to_vec();
-        mirror::avcc_to_annex_b(&mut data);
+        let data = match mirror::avcc_to_annex_b_with_size(nals, self.nal_length_size) {
+            Ok(data) => data,
+            Err(()) => {
+                tracing::warn!(
+                    nal_length_size = self.nal_length_size,
+                    len = nals.len(),
+                    "mirroring frame lengths invalid"
+                );
+                return;
+            }
+        };
         if let Err(error) = self.packet(2, 0, pts_ns, &data) {
             tracing::warn!(%error, "mirroring frame write failed");
             self.close();

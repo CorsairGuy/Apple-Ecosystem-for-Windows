@@ -1,0 +1,85 @@
+# Shared visual overlay
+
+`wallpaper/native/overlay.c` is the single composition layer for:
+
+- the wallpaper saver;
+- AirPlay mirroring (`airplay/native/video-viewer.c`);
+- HLS playback (`airplay/player/dexp-gst-player.c`).
+
+Each call creates one owned, click-through, non-activating layered window. The
+overlay does not own a decoder and never reads or copies the wallpaper/video
+frame. The wallpaper host still feeds one decoded stream to the desktop and
+saver surfaces; the overlay is a separate top window over them.
+
+## Layers and order
+
+From back to front: wallpaper/video surface, translucent now-playing card,
+date, large time. The card is at the lower left on the saver and at the upper
+left on mirroring/player surfaces so playback controls stay unobstructed.
+
+The switches in **Настройки → Экран** are written to `overlay.ini`:
+
+```ini
+clock=1
+date=1
+music=1
+progress=1
+on_saver=1
+on_mirroring=1
+on_player=1
+hour24=-1
+locale=
+timezone_minutes=auto
+transition_ms=560
+opacity=245
+```
+
+`hour24` is `-1` for the locale default, `0` for 12-hour, `1` for 24-hour.
+`timezone_minutes` is a fixed offset east of UTC; `auto` uses the system zone.
+The file is read beside `wallpaper.ini`, with a fallback to
+`%LOCALAPPDATA%\AppleEcosystem\overlay.ini`.
+
+## Now playing
+
+The AirPlay receiver's `Events` implementation writes
+`%LOCALAPPDATA%\AppleEcosystem\overlay\now-playing.ini` and caches artwork as
+`cover.jpg` or `cover.png` beside it. It contains only sender metadata and the
+playback state; no screen pixels, keys or pairing data are written. Any overlay
+process polls that file, so the saver, viewer and player show the same card
+without a second decoder or a window-to-window link.
+
+## Clock drawing
+
+The digits are this repository's own rounded GDI+ paths. Auxiliary text uses
+the installed Segoe UI family. No Apple font file or outline is shipped.
+Each changed character rolls vertically inside a clipped time line with a
+short three-sample motion exposure. The default 560 ms is adjustable; it is an
+approximation, not a confirmed Apple duration.
+
+## Preview assets
+
+- `clock-comparison.png` — the supplied reference (left) and a render of the
+  own digits on a neutral background (right).
+- `clock-roll.gif` and `clock-roll-sheet.png` — a 560 ms character roll.
+- `layers.png` — clock plus the now-playing card at 1280×800.
+
+These were rendered from the same drawing code on a DIB, then composited by
+ImageMagick. They verify glyph/layout output; they are not a screenshot of a
+live layered window on a physical monitor.
+
+## Verification status
+
+- `cargo test -p apple-airplay --lib`: 4 passed, including now-playing file
+  output and overlay-directory resolution.
+- `cargo test -p apple-ecosystem`: 7 passed, including overlay settings
+  persistence.
+- `cargo build -p apple-ecosystem` (Windows GNU) passed.
+- `airplay/native/build.sh` rebuilt `video-viewer.exe`, `dexp-gst-player.exe`
+  and `photo-viewer.exe` with the overlay and GDI+.
+- `overlay.c` was compiled with GCC and rendered to DIB for the assets above.
+
+Not verified in this run: a live layered window on real monitors, mixed DPI,
+resolution changes, focus retention, actual saver/video synchronization,
+AirPlay from a real iPhone/Mac, sound, and A/V synchronization. The Mac
+black-frame cause is not declared confirmed; the core now logs the declared NAL
+length so the next Mac session can distinguish framing from key failure.

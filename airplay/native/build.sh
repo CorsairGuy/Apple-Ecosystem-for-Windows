@@ -14,13 +14,13 @@ cc=${CC:-gcc}
 gst_cflags=$(pkg-config --cflags gstreamer-1.0 gstreamer-app-1.0 gstreamer-video-1.0 glib-2.0)
 gst_libs=$(pkg-config --libs gstreamer-1.0 gstreamer-app-1.0 gstreamer-video-1.0 glib-2.0)
 
-"$cc" -O2 -Wall -Wextra -o "$out/dexp-gst-player.exe" \
-  ../player/dexp-gst-player.c \
-  $gst_cflags $gst_libs -lgdi32 -luser32 -ldwmapi -lole32 -lshell32
+"$cc" -O2 -Wall -Wextra -I../../wallpaper/native -o "$out/dexp-gst-player.exe" \
+  ../player/dexp-gst-player.c ../../wallpaper/native/overlay.c \
+  $gst_cflags $gst_libs -lgdi32 -luser32 -ldwmapi -lole32 -lshell32 -lgdiplus
 
-"$cc" -O2 -Wall -Wextra -o "$out/video-viewer.exe" \
-  video-viewer.c \
-  $gst_cflags $gst_libs -luser32 -lgdi32
+"$cc" -O2 -Wall -Wextra -I../../wallpaper/native -o "$out/video-viewer.exe" \
+  video-viewer.c ../../wallpaper/native/overlay.c \
+  $gst_cflags $gst_libs -luser32 -lgdi32 -lgdiplus
 
 "$cc" -O2 -Wall -Wextra -o "$out/photo-viewer.exe" \
   photo-viewer.c \

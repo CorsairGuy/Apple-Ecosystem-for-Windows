@@ -42,6 +42,8 @@
 #include <gst/gst.h>
 #include <gst/video/videooverlay.h>
 
+#include "overlay.h"
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -53,6 +55,7 @@ typedef struct {
   GstVideoOverlay *overlay;
   GMainLoop *loop;
   HWND window;
+  HWND visual_overlay;
   HFONT title_font;
   HFONT body_font;
   HFONT hint_font;
@@ -827,6 +830,10 @@ static HWND create_window(App *app, const wchar_t *title) {
   if (!window)
     return NULL;
   ShowWindow(window, SW_SHOW);
+  app->visual_overlay = overlay_create(window, info.rcMonitor.left, info.rcMonitor.top,
+      info.rcMonitor.right - info.rcMonitor.left,
+      info.rcMonitor.bottom - info.rcMonitor.top, OVERLAY_PLAYER);
+  if (app->visual_overlay) overlay_show(app->visual_overlay, 1);
   GetCursorPos(&app->cursor);
   app->has_cursor = TRUE;
   take_foreground(window);
@@ -1023,6 +1030,10 @@ static void report_streams(App *app, GstStreamCollection *collection) {
 /* --------------------------------------------------------------- control -- */
 
 static void quit_main(App *app) {
+  if (app->visual_overlay) {
+    overlay_destroy(app->visual_overlay);
+    app->visual_overlay = NULL;
+  }
   if (app->loop)
     g_main_loop_quit(app->loop);
 }

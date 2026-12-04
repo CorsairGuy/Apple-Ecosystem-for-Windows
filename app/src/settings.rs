@@ -121,6 +121,7 @@ enum Section {
     AirPlay,
     Wallpaper,
     Saver,
+    Overlay,
     Monitors,
     Memory,
     Network,
@@ -129,11 +130,12 @@ enum Section {
 
 impl Section {
     /// The order of the sidebar, top to bottom.
-    const ALL: [Section; 8] = [
+    const ALL: [Section; 9] = [
         Section::General,
         Section::AirPlay,
         Section::Wallpaper,
         Section::Saver,
+        Section::Overlay,
         Section::Monitors,
         Section::Memory,
         Section::Network,
@@ -146,6 +148,7 @@ impl Section {
             Section::AirPlay => "AirPlay",
             Section::Wallpaper => "Обои Aerial",
             Section::Saver => "Экранная заставка",
+            Section::Overlay => "Экран",
             Section::Monitors => "Мониторы",
             Section::Memory => "Память и кэш",
             Section::Network => "Сеть",
@@ -159,6 +162,7 @@ impl Section {
             Section::AirPlay => Icon::AirPlay,
             Section::Wallpaper => Icon::Photo,
             Section::Saver => Icon::Clock,
+            Section::Overlay => Icon::Clock,
             Section::Monitors => Icon::Screen,
             Section::Memory => Icon::Chip,
             Section::Network => Icon::Globe,
@@ -172,6 +176,7 @@ impl Section {
             Section::AirPlay => C_ACCENT,
             Section::Wallpaper => 0x000A9FFF,
             Section::Saver => 0x00F25ABF,
+            Section::Overlay => 0x00AF52DE,
             Section::Monitors => 0x003D8BFF,
             Section::Memory => 0x00FF9F0A,
             Section::Network => 0x00C7B030,
@@ -199,6 +204,13 @@ enum SwitchKind {
     Live,
     Primary,
     Offline,
+    OverlayClock,
+    OverlayDate,
+    OverlayMusic,
+    OverlayProgress,
+    OverlaySaver,
+    OverlayMirror,
+    OverlayPlayer,
 }
 
 #[derive(Clone)]
@@ -282,6 +294,13 @@ struct Ui {
     live: bool,
     primary_only: bool,
     offline: bool,
+    overlay_clock: bool,
+    overlay_date: bool,
+    overlay_music: bool,
+    overlay_progress: bool,
+    overlay_saver: bool,
+    overlay_mirroring: bool,
+    overlay_player: bool,
     sheet: bool,
     /// The search field currently shows the grey "Поиск" hint instead of an
     /// empty value; typing replaces it.
@@ -325,6 +344,13 @@ impl SwitchKind {
             SwitchKind::Live => state.live,
             SwitchKind::Primary => state.primary_only,
             SwitchKind::Offline => state.offline,
+            SwitchKind::OverlayClock => state.overlay_clock,
+            SwitchKind::OverlayDate => state.overlay_date,
+            SwitchKind::OverlayMusic => state.overlay_music,
+            SwitchKind::OverlayProgress => state.overlay_progress,
+            SwitchKind::OverlaySaver => state.overlay_saver,
+            SwitchKind::OverlayMirror => state.overlay_mirroring,
+            SwitchKind::OverlayPlayer => state.overlay_player,
         }
     }
 
@@ -334,6 +360,13 @@ impl SwitchKind {
             SwitchKind::Live => state.live = !state.live,
             SwitchKind::Primary => state.primary_only = !state.primary_only,
             SwitchKind::Offline => state.offline = !state.offline,
+            SwitchKind::OverlayClock => state.overlay_clock = !state.overlay_clock,
+            SwitchKind::OverlayDate => state.overlay_date = !state.overlay_date,
+            SwitchKind::OverlayMusic => state.overlay_music = !state.overlay_music,
+            SwitchKind::OverlayProgress => state.overlay_progress = !state.overlay_progress,
+            SwitchKind::OverlaySaver => state.overlay_saver = !state.overlay_saver,
+            SwitchKind::OverlayMirror => state.overlay_mirroring = !state.overlay_mirroring,
+            SwitchKind::OverlayPlayer => state.overlay_player = !state.overlay_player,
         }
     }
 }
@@ -481,6 +514,13 @@ unsafe extern "system" fn settings_proc(
                 live: config.mode == "live",
                 primary_only: config.primary_only,
                 offline: config.offline,
+                overlay_clock: config.overlay_clock,
+                overlay_date: config.overlay_date,
+                overlay_music: config.overlay_music,
+                overlay_progress: config.overlay_progress,
+                overlay_saver: config.overlay_saver,
+                overlay_mirroring: config.overlay_mirroring,
+                overlay_player: config.overlay_player,
                 sheet: false,
                 search_hint: false,
                 status: current_status(),
@@ -757,6 +797,46 @@ fn groups(section: Section) -> Vec<Group> {
                     Row {
                         label: "Пауза обоев",
                         control: Control::Action(ID_PAUSE),
+                    },
+                ],
+            },
+        ],
+        Section::Overlay => vec![
+            Group {
+                caption: "Слои",
+                rows: vec![
+                    Row {
+                        label: "Часы",
+                        control: Control::Switch(SwitchKind::OverlayClock),
+                    },
+                    Row {
+                        label: "Дата над временем",
+                        control: Control::Switch(SwitchKind::OverlayDate),
+                    },
+                    Row {
+                        label: "Текущая музыка",
+                        control: Control::Switch(SwitchKind::OverlayMusic),
+                    },
+                    Row {
+                        label: "Полоса прогресса",
+                        control: Control::Switch(SwitchKind::OverlayProgress),
+                    },
+                ],
+            },
+            Group {
+                caption: "Где показывать",
+                rows: vec![
+                    Row {
+                        label: "Экранная заставка",
+                        control: Control::Switch(SwitchKind::OverlaySaver),
+                    },
+                    Row {
+                        label: "AirPlay-зеркалирование",
+                        control: Control::Switch(SwitchKind::OverlayMirror),
+                    },
+                    Row {
+                        label: "Видеоплеер",
+                        control: Control::Switch(SwitchKind::OverlayPlayer),
                     },
                 ],
             },
@@ -1693,6 +1773,18 @@ fn apply(hwnd: HWND) {
                 value
             }
         },
+        overlay_clock: state.overlay_clock,
+        overlay_date: state.overlay_date,
+        overlay_music: state.overlay_music,
+        overlay_progress: state.overlay_progress,
+        overlay_saver: state.overlay_saver,
+        overlay_mirroring: state.overlay_mirroring,
+        overlay_player: state.overlay_player,
+        overlay_hour24: current.overlay_hour24,
+        overlay_locale: current.overlay_locale.clone(),
+        overlay_timezone_minutes: current.overlay_timezone_minutes,
+        overlay_transition_ms: current.overlay_transition_ms,
+        overlay_opacity: current.overlay_opacity,
     };
     *ui().lock().expect("ui lock") = Some(state);
     sync_fields(hwnd);
