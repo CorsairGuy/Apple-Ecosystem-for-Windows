@@ -724,8 +724,10 @@ static void paint(Overlay *o) {
   GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
   GdipGraphicsClear(g, 0x00000000);
   ULONGLONG now = GetTickCount64();
-  draw_clock(o, g, now);
+  /* Card first, then the date/time: information stays legible if a small
+   * surface makes the card and clock overlap. */
   draw_music(o, g);
+  draw_clock(o, g, now);
   GdipDeleteGraphics(g);
   GdiFlush();
   POINT dst = {o->x, o->y};
