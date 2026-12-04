@@ -62,12 +62,37 @@ the path in `APPLE_OVERLAY_FONT`. It is used for the date and metadata only;
 the large digits remain the built-in paths so the clock does not depend on a
 redistributed font.
 
+## Player transport
+
+The HLS player (`airplay/player/dexp-gst-player.c`) uses the same glass
+language for a full-width transport overlay. It follows the tvOS 26 player:
+a transparent-to-black gradient across the bottom of the picture, the title at
+the leading edge, the timeline across the width, and small glass pills below
+it. When the overlay opens, it captures the bottom strip while the overlay is
+still hidden and blurs that capture with GDI+. Each pill clips itself to that
+capture and adds the white-to-`C5D3E2` sheen used by the clock digits, so the
+video is visible through the glass instead of sitting under an opaque strip.
+
+The overlay is a per-pixel-alpha layered window. Areas outside the pills and
+timeline are click-through, so clicking the video still toggles playback. The
+pills contain play/pause and 10-second skip actions; elapsed and remaining time
+sit under the scrubber; volume and close sit at the trailing edge. The overlay
+hides after four idle seconds and does not take keyboard focus.
+
+![Player glass transport](player-glass.png)
+
+The screenshot is a render of the same C drawing code over a synthetic video
+frame. The title is the generic `AirPlay` label because the HLS helper is not
+given a display title. The live capture path, a real video under the overlay,
+and multi-monitor DPI still need a physical run.
+
 ## Preview assets
 
 - `clock-comparison.png` — the supplied reference (left) and a render of the
   own digits on a neutral background (right).
 - `clock-roll.gif` and `clock-roll-sheet.png` — a 560 ms character roll.
 - `layers.png` — clock plus the now-playing card at 1280×800.
+- `player-glass.png` — the transport panel over a synthetic video frame.
 
 These were rendered from the same drawing code on a DIB, then composited by
 ImageMagick. They verify glyph/layout output; they are not a screenshot of a

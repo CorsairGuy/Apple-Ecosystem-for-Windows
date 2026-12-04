@@ -20,16 +20,18 @@
  *        dexp-gst-player --notice=drm       show a card instead of video
  *
  * The window is Apple TV style: no title bar, no taskbar button, pure black,
- * video letterboxed and the cursor hidden until the control bar appears.
+ * video letterboxed and the cursor hidden until the glass transport overlay
+ * appears.
  * A separate console is still created by the receiver (the Direct3D sink
  * needs a normal startup state); it is hidden as soon as the process starts.
  *
- * Controls: moving the mouse or pressing a key shows a bar over the video
- * with play/pause, a seek slider and a volume slider.
+ * Controls: moving the mouse or pressing a key shows the full-width glass
+ * overlay with a timeline, play/pause and 10-second pills, volume and close.
  *
  *   mouse : click the video      play/pause
  *           click/drag progress  seek
  *           click/drag volume    volume
+ *           click close          exit
  *   keys  : Space play/pause, Left/Right -/+10 s, Up/Down volume,
  *           M mute, Esc close
  */
@@ -42,8 +44,11 @@
 #include <gst/gst.h>
 #include <gst/video/videooverlay.h>
 
+#include <objidl.h>
+#include <gdiplus.h>
 #include "overlay.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -76,11 +81,22 @@ typedef struct {
   gint audio_streams;
   gint video_streams;
   gboolean layout_dirty;
-  /* Control bar: its own window above the video, shown on mouse/keyboard
-   * movement and hidden again after a few idle seconds. */
+  /* Transport overlay: its own window over the bottom of the video, shown on
+   * mouse/keyboard movement and hidden again after a few idle seconds. */
   HWND controls;
-  HFONT bar_font;
   gboolean bar_visible;
+  /* The control panel is a per-pixel-alpha layered surface: the video behind
+   * it is captured once when the panel appears, blurred, and used as the
+   * glass backdrop. The panel itself then uses the same gradient as the
+   * clock digits instead of an opaque strip. */
+  HDC control_dc;
+  HBITMAP control_dib;
+  void *control_bits;
+  gint control_w;
+  gint control_h;
+  GpBitmap *backdrop;
+  gboolean gdiplus_ready;
+  ULONG_PTR gdiplus_token;
   gboolean paused;
   gboolean muted;
   gdouble volume;
@@ -93,10 +109,13 @@ typedef struct {
   gboolean has_cursor;
   gint64 painted_position;
   RECT play_rect;
+  RECT back_rect;
+  RECT forward_rect;
   RECT progress_rect;
   RECT time_rect;
   RECT volume_rect;
   RECT volume_mute_rect;
+  RECT close_rect;
 } App;
 
 static App *g_app = NULL;
@@ -302,8 +321,12 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT message, WPARAM wparam,
   case WM_SIZE:
     if (app) {
       app->layout_dirty = TRUE;
-      if (app->bar_visible)
-        place_bar(app);
+      if (app->bar_visible) {
+        /* A resize changes the pixels under the pills; hide, recapture and
+         * show again rather than stretching an old backdrop. */
+        hide_bar(app);
+        show_bar(app);
+      }
     }
     return 0;
   case WM_KEYDOWN:
@@ -461,66 +484,555 @@ static void toggle_mute(App *app) {
   show_bar(app);
 }
 
-/* The bar is a strip near the bottom edge of the video window. */
-static RECT bar_rect(App *app) {
-  RECT client;
-  RECT bar;
-  GetClientRect(app->window, &client);
-  gint width = client.right - client.left;
-  gint height = client.bottom - client.top;
-  gint bar_width = width - 160;
-  if (bar_width > 1000)
-    bar_width = 1000;
-  if (bar_width < 420)
-    bar_width = width - 80;
-  if (bar_width < 200)
-    bar_width = width;
-  bar.left = (width - bar_width) / 2;
-  bar.right = bar.left + bar_width;
-  bar.bottom = height - 48;
-  bar.top = bar.bottom - 64;
-  return bar;
+/* ------------------------------------------------------------- glass UI -- */
+
+/* MinGW's GDI+ import library does not export the blur effect GUID. */
+static const GUID kBlurEffectGuid = {
+    0x633c80a4, 0x1843, 0x482b,
+    {0x9e, 0xf2, 0xbe, 0x28, 0x34, 0xc5, 0xfd, 0xd4}};
+
+/* The transport is a full-width bottom overlay, like the tvOS player: a
+ * transparent-to-black gradient with the title at the leading edge, the
+ * timeline across the width, and small glass pills below it. Pills are
+ * clipped to a blurred capture of the video underneath, then tinted with the
+ * same white-to-C5D3E2 gradient as the clock digits. */
+
+static double ui_scale(void) {
+  HDC screen = GetDC(NULL);
+  int dpi = screen ? GetDeviceCaps(screen, LOGPIXELSY) : 96;
+  if (screen)
+    ReleaseDC(NULL, screen);
+  return dpi > 0 ? (double)dpi / 96.0 : 1.0;
+}
+
+static GpPath *glass_path(float x, float y, float w, float h, float radius) {
+  GpPath *path = NULL;
+  if (GdipCreatePath(FillModeAlternate, &path) != Ok || !path)
+    return NULL;
+  float d = radius * 2;
+  if (d > w)
+    d = w;
+  if (d > h)
+    d = h;
+  GdipAddPathArc(path, x, y, d, d, 180, 90);
+  GdipAddPathArc(path, x + w - d, y, d, d, 270, 90);
+  GdipAddPathArc(path, x + w - d, y + h - d, d, d, 0, 90);
+  GdipAddPathArc(path, x, y + h - d, d, d, 90, 90);
+  GdipClosePathFigure(path);
+  return path;
+}
+
+static void glass_text(GpGraphics *g, const wchar_t *text, float x, float y,
+                       float width, float height, float size, int align,
+                       ARGB color, int weight) {
+  if (!text || !*text || size < 1)
+    return;
+  GpFontFamily *family = NULL;
+  GpFont *font = NULL;
+  GpStringFormat *format = NULL;
+  GpBrush *brush = NULL;
+  if (GdipCreateFontFamilyFromName(L"Segoe UI", NULL, &family) != Ok || !family)
+    return;
+  if (GdipCreateFont(family, size, weight, UnitPixel, &font) != Ok || !font) {
+    GdipDeleteFontFamily(family);
+    return;
+  }
+  GdipCreateStringFormat(0, LANG_NEUTRAL, &format);
+  if (format) {
+    GdipSetStringFormatAlign(format, align);
+    GdipSetStringFormatLineAlign(format, StringAlignmentCenter);
+    GdipSetStringFormatFlags(format, StringFormatFlagsNoWrap | StringFormatFlagsNoClip);
+    GdipSetStringFormatTrimming(format, StringTrimmingEllipsisCharacter);
+  }
+  GdipCreateSolidFill(color, &brush);
+  if (brush) {
+    GpRectF rect = {x, y, width, height};
+    GdipDrawString(g, text, -1, font, &rect, format, brush);
+    GdipDeleteBrush(brush);
+  }
+  if (format)
+    GdipDeleteStringFormat(format);
+  GdipDeleteFont(font);
+  GdipDeleteFontFamily(family);
+}
+
+/* The full-width gradient keeps the picture visible at the top and gives the
+ * white title and timeline a dark base at the bottom. */
+static void draw_glass_background(GpGraphics *g, int width, int height) {
+  GpRectF upper = {0, 0, (float)width, (float)height * 0.56f};
+  GpRectF lower = {0, (float)height * 0.56f, (float)width,
+                   (float)height * 0.44f};
+  GpLineGradient *top = NULL;
+  GpLineGradient *bottom = NULL;
+  if (GdipCreateLineBrushFromRect(&upper, 0x00101418, 0xA0101418,
+                                  LinearGradientModeVertical, WrapModeTile,
+                                  &top) == Ok &&
+      top) {
+    GdipFillRectangle(g, (GpBrush *)top, 0, 0, (float)width, upper.Height);
+    GdipDeleteBrush(top);
+  }
+  if (GdipCreateLineBrushFromRect(&lower, 0xA0101418, 0xD006090E,
+                                  LinearGradientModeVertical, WrapModeTile,
+                                  &bottom) == Ok &&
+      bottom) {
+    GdipFillRectangle(g, (GpBrush *)bottom, 0, lower.Y, (float)width,
+                      lower.Height);
+    GdipDeleteBrush(bottom);
+  }
+}
+
+static void draw_glass_pill(App *app, GpGraphics *g, RECT r, int primary) {
+  float x = (float)r.left;
+  float y = (float)r.top;
+  float w = (float)(r.right - r.left);
+  float h = (float)(r.bottom - r.top);
+  if (w < 2 || h < 2)
+    return;
+  float radius = h * 0.5f;
+  GpPath *path = glass_path(x + 0.5f, y + 0.5f, w - 1.0f, h - 1.0f, radius);
+  if (!path)
+    return;
+  GdipSetClipPath(g, path, CombineModeReplace);
+  if (app->backdrop) {
+    GdipDrawImageRectI(g, app->backdrop, 0, 0, app->control_w, app->control_h);
+  } else {
+    GpSolidFill *fallback = NULL;
+    GdipCreateSolidFill(0x50101418, &fallback);
+    if (fallback) {
+      GdipFillRectangle(g, fallback, x, y, w, h);
+      GdipDeleteBrush(fallback);
+    }
+  }
+  GpSolidFill *tint = NULL;
+  GdipCreateSolidFill(primary ? 0x58101418 : 0x68101418, &tint);
+  if (tint) {
+    GdipFillRectangle(g, tint, x, y, w, h);
+    GdipDeleteBrush(tint);
+  }
+  GpRectF box = {x, y, w, h};
+  GpLineGradient *sheen = NULL;
+  if (GdipCreateLineBrushFromRect(&box, 0x40FFFFFF, 0x06C5D3E2,
+                                  LinearGradientModeVertical, WrapModeTile,
+                                  &sheen) == Ok &&
+      sheen) {
+    GdipFillRectangle(g, (GpBrush *)sheen, x, y, w, h);
+    GdipDeleteBrush(sheen);
+  }
+  GdipResetClip(g);
+
+  GpLineGradient *edge = NULL;
+  if (GdipCreateLineBrushFromRect(&box, 0x96FFFFFF, 0x40C5D3E2,
+                                  LinearGradientModeVertical, WrapModeTile,
+                                  &edge) == Ok &&
+      edge) {
+    GpPen *pen = NULL;
+    if (GdipCreatePen2((GpBrush *)edge, 1.1f, UnitPixel, &pen) == Ok && pen) {
+      GdipDrawPath(g, pen, path);
+      GdipDeletePen(pen);
+    }
+    GdipDeleteBrush(edge);
+  }
+  GdipDeletePath(path);
+}
+
+static void draw_title(GpGraphics *g, double scale) {
+  float pad = (float)(48.0 * scale);
+  glass_text(g, L"СЕЙЧАС ВОСПРОИЗВОДИТСЯ", pad, 20.0f * (float)scale,
+             900.0f * (float)scale, 20.0f * (float)scale,
+             10.5f * (float)scale, StringAlignmentNear, 0xB8FFFFFF,
+             FontStyleRegular);
+  glass_text(g, L"AirPlay", pad, 35.0f * (float)scale,
+             900.0f * (float)scale, 42.0f * (float)scale,
+             30.0f * (float)scale, StringAlignmentNear, 0xF5FFFFFF,
+             FontStyleBold);
+}
+
+static void draw_play_button(App *app, GpGraphics *g, double scale) {
+  RECT rect = app->play_rect;
+  float left = (float)rect.left;
+  float size = (float)(rect.bottom - rect.top) * 0.48f;
+  float cx = left + 22.0f * (float)scale;
+  float cy = (float)(rect.top + rect.bottom) * 0.5f;
+  GpSolidFill *ink = NULL;
+  GdipCreateSolidFill(0xF5FFFFFF, &ink);
+  if (!ink)
+    return;
+  if (app->paused) {
+    GpPointF triangle[3] = {
+        {cx - size * 0.35f, cy - size * 0.55f},
+        {cx - size * 0.35f, cy + size * 0.55f},
+        {cx + size * 0.55f, cy},
+    };
+    GdipFillPolygon(g, ink, triangle, 3, FillModeWinding);
+  } else {
+    float bar_w = size * 0.24f;
+    float bar_h = size * 0.92f;
+    float gap = size * 0.22f;
+    float bx = cx - gap * 0.5f - bar_w;
+    GdipFillRectangle(g, ink, bx, cy - bar_h * 0.5f, bar_w, bar_h);
+    GdipFillRectangle(g, ink, bx + bar_w + gap, cy - bar_h * 0.5f, bar_w,
+                      bar_h);
+  }
+  GdipDeleteBrush(ink);
+  glass_text(g, app->paused ? L"Играть" : L"Пауза",
+             left + 42.0f * (float)scale, (float)rect.top,
+             (float)(rect.right - rect.left) - 48.0f * (float)scale,
+             (float)(rect.bottom - rect.top), 13.5f * (float)scale,
+             StringAlignmentNear, 0xF2FFFFFF, FontStyleRegular);
+}
+
+static void draw_skip_button(GpGraphics *g, RECT rect, gboolean back,
+                             double scale) {
+  float cx = (float)rect.left + 22.0f * (float)scale;
+  float cy = (float)(rect.top + rect.bottom) * 0.5f;
+  float radius = 8.0f * (float)scale;
+  float start = back ? 125.0f : -55.0f;
+  GpPen *arc = NULL;
+  GdipCreatePen1(0xDBFFFFFF, 1.6f * (float)scale, UnitPixel, &arc);
+  if (arc) {
+    GdipSetPenStartCap(arc, LineCapRound);
+    GdipSetPenEndCap(arc, LineCapRound);
+    GdipDrawArc(g, arc, cx - radius, cy - radius, radius * 2, radius * 2,
+                start, 245.0f);
+    GdipDeletePen(arc);
+  }
+  double radians = (double)start * 3.14159265358979323846 / 180.0;
+  float ax = cx + (float)cos(radians) * radius;
+  float ay = cy + (float)sin(radians) * radius;
+  float direction = back ? -1.0f : 1.0f;
+  GpSolidFill *tip = NULL;
+  GdipCreateSolidFill(0xEFFFFFFF, &tip);
+  if (tip) {
+    GpPointF points[3] = {
+        {ax, ay - 2.5f * (float)scale},
+        {ax + direction * 5.0f * (float)scale, ay},
+        {ax, ay + 2.5f * (float)scale},
+    };
+    GdipFillPolygon(g, tip, points, 3, FillModeWinding);
+    GdipDeleteBrush(tip);
+  }
+  glass_text(g, back ? L"−10 с" : L"+10 с",
+             (float)rect.left + 38.0f * (float)scale, (float)rect.top,
+             (float)(rect.right - rect.left) - 42.0f * (float)scale,
+             (float)(rect.bottom - rect.top), 12.5f * (float)scale,
+             StringAlignmentNear, 0xE8FFFFFF, FontStyleRegular);
+}
+
+static void draw_progress(App *app, GpGraphics *g, double scale) {
+  RECT track = app->progress_rect;
+  float left = (float)track.left;
+  float right = (float)track.right;
+  float y = (float)track.top + 8.0f * (float)scale;
+  gint64 position = player_position(app);
+  double fraction =
+      app->duration > 0 ? (double)position / (double)app->duration : 0.0;
+  if (fraction < 0.0)
+    fraction = 0.0;
+  if (fraction > 1.0)
+    fraction = 1.0;
+  float knob_x = left + (right - left) * (float)fraction;
+  float thickness = 3.0f * (float)scale;
+  if (thickness < 2.0f)
+    thickness = 2.0f;
+  GpPen *rest = NULL;
+  GpPen *played = NULL;
+  GdipCreatePen1(0x66FFFFFF, thickness, UnitPixel, &rest);
+  GdipCreatePen1(0xF2FFFFFF, thickness, UnitPixel, &played);
+  if (rest) {
+    GdipSetPenStartCap(rest, LineCapRound);
+    GdipSetPenEndCap(rest, LineCapRound);
+    GdipDrawLine(g, rest, left, y, right, y);
+    GdipDeletePen(rest);
+  }
+  if (played) {
+    GdipSetPenStartCap(played, LineCapRound);
+    GdipSetPenEndCap(played, LineCapRound);
+    if (knob_x > left)
+      GdipDrawLine(g, played, left, y, knob_x, y);
+    GdipDeletePen(played);
+  }
+  GpSolidFill *knob = NULL;
+  GdipCreateSolidFill(0xFFFFFFFF, &knob);
+  if (knob) {
+    float r = 4.0f * (float)scale;
+    GdipFillEllipse(g, knob, knob_x - r, y - r, r * 2, r * 2);
+    GdipDeleteBrush(knob);
+  }
+
+  wchar_t elapsed[24];
+  wchar_t remaining[24];
+  wchar_t remain_label[32];
+  format_time(position, elapsed, G_N_ELEMENTS(elapsed));
+  format_time(app->duration > position ? app->duration - position : 0,
+              remaining, G_N_ELEMENTS(remaining));
+  swprintf(remain_label, G_N_ELEMENTS(remain_label), L"-%ls", remaining);
+  float label_y = y + 8.0f * (float)scale;
+  glass_text(g, elapsed, left, label_y, (right - left) * 0.45f,
+             18.0f * (float)scale, 12.0f * (float)scale, StringAlignmentNear,
+             0xD9FFFFFF, FontStyleRegular);
+  glass_text(g, remain_label, left + (right - left) * 0.55f, label_y,
+             (right - left) * 0.45f, 18.0f * (float)scale,
+             12.0f * (float)scale, StringAlignmentFar, 0xB8FFFFFF,
+             FontStyleRegular);
+}
+
+static void draw_volume(App *app, GpGraphics *g, double scale) {
+  RECT rect = app->volume_rect;
+  float left = (float)rect.left;
+  float right = (float)rect.right;
+  float cy = (float)(rect.top + rect.bottom) * 0.5f;
+  float icon = 9.0f * (float)scale;
+  GpSolidFill *speaker = NULL;
+  GdipCreateSolidFill(0xE6FFFFFF, &speaker);
+  if (speaker) {
+    GpPointF horn[5] = {
+        {left + 13.0f * (float)scale, cy - icon * 0.28f},
+        {left + 13.0f * (float)scale + icon * 0.36f, cy - icon * 0.28f},
+        {left + 13.0f * (float)scale + icon * 0.78f, cy - icon * 0.80f},
+        {left + 13.0f * (float)scale + icon * 0.78f, cy + icon * 0.80f},
+        {left + 13.0f * (float)scale + icon * 0.36f, cy + icon * 0.28f},
+    };
+    GdipFillPolygon(g, speaker, horn, 5, FillModeWinding);
+    GdipDeleteBrush(speaker);
+  }
+  float track_left = left + 36.0f * (float)scale;
+  float track_right = right - 14.0f * (float)scale;
+  float thickness = 2.8f * (float)scale;
+  float level = app->muted ? 0.0f : (float)app->volume;
+  GpPen *rest = NULL;
+  GpPen *played = NULL;
+  GdipCreatePen1(0x55FFFFFF, thickness, UnitPixel, &rest);
+  GdipCreatePen1(0xE6FFFFFF, thickness, UnitPixel, &played);
+  if (rest) {
+    GdipSetPenStartCap(rest, LineCapRound);
+    GdipSetPenEndCap(rest, LineCapRound);
+    GdipDrawLine(g, rest, track_left, cy, track_right, cy);
+    GdipDeletePen(rest);
+  }
+  if (played) {
+    GdipSetPenStartCap(played, LineCapRound);
+    GdipSetPenEndCap(played, LineCapRound);
+    GdipDrawLine(g, played, track_left, cy,
+                 track_left + (track_right - track_left) * level, cy);
+    GdipDeletePen(played);
+  }
+}
+
+static void draw_close_button(GpGraphics *g, RECT rect, double scale) {
+  float cx = (float)(rect.left + rect.right) * 0.5f;
+  float cy = (float)(rect.top + rect.bottom) * 0.5f;
+  float d = 5.0f * (float)scale;
+  GpPen *pen = NULL;
+  GdipCreatePen1(0xE6FFFFFF, 1.5f * (float)scale, UnitPixel, &pen);
+  if (pen) {
+    GdipSetPenStartCap(pen, LineCapRound);
+    GdipSetPenEndCap(pen, LineCapRound);
+    GdipDrawLine(g, pen, cx - d, cy - d, cx + d, cy + d);
+    GdipDrawLine(g, pen, cx + d, cy - d, cx - d, cy + d);
+    GdipDeletePen(pen);
+  }
 }
 
 static void controls_layout(App *app) {
   RECT client;
   GetClientRect(app->controls, &client);
-  gint width = client.right - client.left;
-  gint height = client.bottom - client.top;
-  gint pad = 16;
-  gint size = 36;
-  gint top = (height - size) / 2;
-  gint x = pad;
-  gint time_width = 150;
-  gint volume_width = 130;
-  gint gap = 14;
-  app->play_rect.left = x;
-  app->play_rect.top = top;
-  app->play_rect.right = x + size;
-  app->play_rect.bottom = top + size;
-  x += size + 16;
-  gint progress_width =
-      width - pad - x - time_width - volume_width - 2 * gap - pad;
-  if (progress_width < 80)
-    progress_width = 80;
-  app->progress_rect.left = x;
-  app->progress_rect.right = x + progress_width;
-  app->progress_rect.top = top;
-  app->progress_rect.bottom = top + size;
-  x += progress_width + gap;
-  app->time_rect.left = x;
-  app->time_rect.right = x + time_width;
-  app->time_rect.top = top;
-  app->time_rect.bottom = top + size;
-  app->volume_rect.right = width - pad;
-  app->volume_rect.left = app->volume_rect.right - volume_width;
-  app->volume_rect.top = top;
-  app->volume_rect.bottom = top + size;
-  /* The speaker glyph takes the first 18 px of the volume area. */
-  app->volume_mute_rect.left = app->volume_rect.left;
-  app->volume_mute_rect.right = app->volume_rect.left + 18;
-  app->volume_mute_rect.top = app->volume_rect.top;
-  app->volume_mute_rect.bottom = app->volume_rect.bottom;
+  int width = client.right - client.left;
+  int height = client.bottom - client.top;
+  double scale = height > 0 ? (double)height / 250.0 : 1.0;
+  int pad = (int)(48.0 * scale + 0.5);
+  int pill_h = (int)(40.0 * scale + 0.5);
+  int pill_y = height - (int)(58.0 * scale + 0.5);
+  int gap = (int)(10.0 * scale + 0.5);
+  int x = pad;
+  app->play_rect = (RECT){x, pill_y, x + (int)(104.0 * scale + 0.5),
+                          pill_y + pill_h};
+  x = app->play_rect.right + gap;
+  app->back_rect = (RECT){x, pill_y, x + (int)(84.0 * scale + 0.5),
+                          pill_y + pill_h};
+  x = app->back_rect.right + gap;
+  app->forward_rect = (RECT){x, pill_y, x + (int)(84.0 * scale + 0.5),
+                             pill_y + pill_h};
+
+  app->progress_rect.left = pad;
+  app->progress_rect.right = width - pad;
+  app->progress_rect.top = height - (int)(108.0 * scale + 0.5);
+  app->progress_rect.bottom = app->progress_rect.top + (int)(30.0 * scale + 0.5);
+  app->time_rect = app->progress_rect;
+
+  int close_size = (int)(38.0 * scale + 0.5);
+  app->close_rect = (RECT){width - pad - close_size,
+                           (int)(22.0 * scale + 0.5),
+                           width - pad,
+                           (int)(22.0 * scale + 0.5) + close_size};
+  int volume_w = (int)(160.0 * scale + 0.5);
+  app->volume_rect = (RECT){app->close_rect.left - gap - volume_w,
+                            (int)(22.0 * scale + 0.5),
+                            app->close_rect.left - gap,
+                            (int)(22.0 * scale + 0.5) + close_size};
+  app->volume_mute_rect = (RECT){app->volume_rect.left,
+                                 app->volume_rect.top,
+                                 app->volume_rect.left + (int)(32.0 * scale),
+                                 app->volume_rect.bottom};
+}
+
+static RECT bar_rect(App *app) {
+  RECT client;
+  GetClientRect(app->window, &client);
+  int width = client.right - client.left;
+  int height = client.bottom - client.top;
+  double scale = ui_scale();
+  int overlay = (int)(250.0 * scale + 0.5);
+  if (overlay > height)
+    overlay = height;
+  RECT bar = {0, height - overlay, width, height};
+  return bar;
+}
+
+static void ensure_controls_surface(App *app) {
+  if (!app->controls)
+    return;
+  RECT client;
+  GetClientRect(app->controls, &client);
+  int width = client.right - client.left;
+  int height = client.bottom - client.top;
+  if (width < 1 || height < 1)
+    return;
+  if (app->control_dc && app->control_w == width && app->control_h == height)
+    return;
+  if (app->control_dc)
+    DeleteDC(app->control_dc);
+  if (app->control_dib)
+    DeleteObject(app->control_dib);
+  app->control_dc = NULL;
+  app->control_dib = NULL;
+  app->control_bits = NULL;
+  HDC screen = GetDC(NULL);
+  if (!screen)
+    return;
+  app->control_dc = CreateCompatibleDC(screen);
+  BITMAPINFO info;
+  memset(&info, 0, sizeof info);
+  info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+  info.bmiHeader.biWidth = width;
+  info.bmiHeader.biHeight = -height;
+  info.bmiHeader.biPlanes = 1;
+  info.bmiHeader.biBitCount = 32;
+  info.bmiHeader.biCompression = BI_RGB;
+  app->control_dib =
+      CreateDIBSection(screen, &info, DIB_RGB_COLORS, &app->control_bits, NULL, 0);
+  ReleaseDC(NULL, screen);
+  if (app->control_dib && app->control_bits) {
+    SelectObject(app->control_dc, app->control_dib);
+    app->control_w = width;
+    app->control_h = height;
+  }
+}
+
+static void free_backdrop(App *app) {
+  if (app->backdrop) {
+    GdipDisposeImage(app->backdrop);
+    app->backdrop = NULL;
+  }
+}
+
+/* Capture the bottom strip while the overlay is hidden. The pills sample their
+ * own part of this image, so every pill refracts the video directly below it. */
+static void capture_backdrop(App *app, RECT screen_rect) {
+  free_backdrop(app);
+  int width = screen_rect.right - screen_rect.left;
+  int height = screen_rect.bottom - screen_rect.top;
+  if (width < 1 || height < 1)
+    return;
+  HDC screen = GetDC(NULL);
+  if (!screen)
+    return;
+  HDC memory = CreateCompatibleDC(screen);
+  HBITMAP bitmap = CreateCompatibleBitmap(screen, width, height);
+  if (memory && bitmap) {
+    HGDIOBJ old = SelectObject(memory, bitmap);
+    if (!BitBlt(memory, 0, 0, width, height, screen, screen_rect.left,
+                screen_rect.top, SRCCOPY | CAPTUREBLT)) {
+      BitBlt(memory, 0, 0, width, height, screen, screen_rect.left,
+             screen_rect.top, SRCCOPY);
+    }
+    SelectObject(memory, old);
+    if (GdipCreateBitmapFromHBITMAP(bitmap, NULL, &app->backdrop) == Ok &&
+        app->backdrop) {
+      RECT rect = {0, 0, width, height};
+      CGpEffect *effect = NULL;
+      BlurParams params;
+      params.radius = (REAL)(14.0 * ui_scale());
+      params.expandEdge = TRUE;
+      if (GdipCreateEffect(kBlurEffectGuid, &effect) == Ok && effect) {
+        GdipSetEffectParameters(effect, &params, sizeof params);
+        GdipBitmapApplyEffect(app->backdrop, effect, &rect, FALSE, NULL, NULL);
+        GdipDeleteEffect(effect);
+      }
+    }
+  }
+  if (bitmap)
+    DeleteObject(bitmap);
+  if (memory)
+    DeleteDC(memory);
+  ReleaseDC(NULL, screen);
+}
+
+static gboolean ensure_player_gdiplus(App *app) {
+  if (app->gdiplus_ready)
+    return TRUE;
+  GdiplusStartupInput input;
+  memset(&input, 0, sizeof input);
+  input.GdiplusVersion = 1;
+  if (GdiplusStartup(&app->gdiplus_token, &input, NULL) != Ok)
+    return FALSE;
+  app->gdiplus_ready = TRUE;
+  return TRUE;
+}
+
+static void paint_controls(App *app) {
+  if (!app || !app->controls || !ensure_player_gdiplus(app))
+    return;
+  ensure_controls_surface(app);
+  if (!app->control_dc || !app->control_bits)
+    return;
+  GpGraphics *g = NULL;
+  if (GdipCreateFromHDC(app->control_dc, &g) != Ok || !g)
+    return;
+  GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+  GdipSetTextRenderingHint(g, TextRenderingHintAntiAliasGridFit);
+  GdipSetInterpolationMode(g, InterpolationModeHighQualityBicubic);
+  GdipGraphicsClear(g, 0x00000000);
+
+  int width = app->control_w;
+  int height = app->control_h;
+  double scale = height > 0 ? (double)height / 250.0 : 1.0;
+  draw_glass_background(g, width, height);
+  draw_glass_pill(app, g, app->volume_rect, 0);
+  draw_glass_pill(app, g, app->close_rect, 0);
+  draw_glass_pill(app, g, app->play_rect, 1);
+  draw_glass_pill(app, g, app->back_rect, 0);
+  draw_glass_pill(app, g, app->forward_rect, 0);
+  draw_title(g, scale);
+  draw_play_button(app, g, scale);
+  draw_skip_button(g, app->back_rect, TRUE, scale);
+  draw_skip_button(g, app->forward_rect, FALSE, scale);
+  draw_progress(app, g, scale);
+  draw_volume(app, g, scale);
+  draw_close_button(g, app->close_rect, scale);
+  GdipDeleteGraphics(g);
+  GdiFlush();
+
+  RECT window;
+  GetWindowRect(app->controls, &window);
+  POINT destination = {window.left, window.top};
+  POINT source = {0, 0};
+  SIZE size = {width, height};
+  HDC screen = GetDC(NULL);
+  BLENDFUNCTION blend = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+  UpdateLayeredWindow(app->controls, screen, &destination, &size,
+                      app->control_dc, &source, 0, &blend, ULW_ALPHA);
+  if (screen)
+    ReleaseDC(NULL, screen);
 }
 
 static void place_bar(App *app) {
@@ -529,18 +1041,13 @@ static void place_bar(App *app) {
   RECT bar = bar_rect(app);
   POINT origin = {0, 0};
   ClientToScreen(app->window, &origin);
+  int x = origin.x + bar.left;
+  int y = origin.y + bar.top;
+  int width = bar.right - bar.left;
+  int height = bar.bottom - bar.top;
+  SetWindowPos(app->controls, HWND_TOP, x, y, width, height,
+               SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOREDRAW);
   controls_layout(app);
-  RECT wanted = {origin.x + bar.left, origin.y + bar.top,
-                 origin.x + bar.right, origin.y + bar.bottom};
-  RECT current;
-  GetWindowRect(app->controls, &current);
-  /* Moving the popup on every mouse message made Windows drop and recreate
-   * it under the pointer; that was the visible flicker. */
-  if (IsWindowVisible(app->controls) && EqualRect(&current, &wanted))
-    return;
-  SetWindowPos(app->controls, HWND_TOP, wanted.left, wanted.top,
-               wanted.right - wanted.left, wanted.bottom - wanted.top,
-               SWP_NOACTIVATE | SWP_SHOWWINDOW);
 }
 
 static gdouble fraction_at(RECT track, gint x) {
@@ -565,107 +1072,12 @@ static void seek_from_x(App *app, gint x) {
 
 static void volume_from_x(App *app, gint x) {
   RECT track = app->volume_rect;
-  track.left += 18; /* the speaker glyph is not part of the slider */
+  track.left += (LONG)(36.0 * (app->control_h / 250.0));
+  track.right -= (LONG)(14.0 * (app->control_h / 250.0));
   app->volume = fraction_at(track, x);
   app->muted = app->volume <= 0.0;
   apply_volume(app);
   InvalidateRect(app->controls, NULL, TRUE);
-}
-
-static void paint_controls(App *app, HDC dc) {
-  RECT client;
-  GetClientRect(app->controls, &client);
-  HBRUSH background = CreateSolidBrush(RGB(22, 22, 24));
-  FillRect(dc, &client, background);
-  DeleteObject(background);
-
-  HPEN edge = CreatePen(PS_SOLID, 1, RGB(64, 64, 68));
-  HGDIOBJ edge_old = SelectObject(dc, edge);
-  HGDIOBJ null_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-  Rectangle(dc, client.left, client.top, client.right, client.bottom);
-  SelectObject(dc, null_brush);
-  SelectObject(dc, edge_old);
-  DeleteObject(edge);
-
-  HBRUSH light = CreateSolidBrush(RGB(245, 245, 247));
-  HGDIOBJ brush_old = SelectObject(dc, light);
-
-  RECT button = app->play_rect;
-  if (app->paused) {
-    POINT triangle[3] = {{button.left + 12, button.top + 9},
-                         {button.left + 12, button.bottom - 9},
-                         {button.right - 9, (button.top + button.bottom) / 2}};
-    Polygon(dc, triangle, 3);
-  } else {
-    RECT left = {button.left + 11, button.top + 9, button.left + 16,
-                 button.bottom - 9};
-    RECT right = {button.right - 16, button.top + 9, button.right - 11,
-                  button.bottom - 9};
-    FillRect(dc, &left, light);
-    FillRect(dc, &right, light);
-  }
-
-  gint64 position = player_position(app);
-  gdouble fraction = 0.0;
-  if (app->duration > 0)
-    fraction = (gdouble)position / (gdouble)app->duration;
-  if (fraction < 0.0)
-    fraction = 0.0;
-  if (fraction > 1.0)
-    fraction = 1.0;
-  RECT track = app->progress_rect;
-  gint middle = (track.top + track.bottom) / 2;
-  gint knob = track.left + (gint)((track.right - track.left) * fraction);
-  HPEN rest = CreatePen(PS_SOLID, 4, RGB(88, 88, 94));
-  HPEN played = CreatePen(PS_SOLID, 4, RGB(245, 245, 247));
-  HGDIOBJ pen_old = SelectObject(dc, rest);
-  MoveToEx(dc, track.left, middle, NULL);
-  LineTo(dc, track.right, middle);
-  SelectObject(dc, played);
-  MoveToEx(dc, track.left, middle, NULL);
-  LineTo(dc, knob, middle);
-  Ellipse(dc, knob - 7, middle - 7, knob + 7, middle + 7);
-  SelectObject(dc, pen_old);
-  DeleteObject(played);
-  DeleteObject(rest);
-
-  wchar_t elapsed[16];
-  wchar_t total[16];
-  wchar_t label[64];
-  format_time(position, elapsed, G_N_ELEMENTS(elapsed));
-  format_time(app->duration, total, G_N_ELEMENTS(total));
-  swprintf(label, G_N_ELEMENTS(label), L"%ls / %ls", elapsed, total);
-  SetBkMode(dc, TRANSPARENT);
-  SetTextColor(dc, RGB(198, 198, 204));
-  SelectObject(dc, app->bar_font);
-  DrawTextW(dc, label, -1, &app->time_rect,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-
-  RECT volume = app->volume_rect;
-  gint centre = (volume.top + volume.bottom) / 2;
-  POINT horn[5] = {{volume.left, centre - 3},
-                   {volume.left + 5, centre - 3},
-                   {volume.left + 11, centre - 9},
-                   {volume.left + 11, centre + 9},
-                   {volume.left + 5, centre + 3}};
-  Polygon(dc, horn, 5);
-  SelectObject(dc, brush_old);
-
-  gint volume_left = volume.left + 18;
-  gdouble level = app->muted ? 0.0 : app->volume;
-  gint volume_knob = volume_left + (gint)((volume.right - volume_left) * level);
-  HPEN volume_rest = CreatePen(PS_SOLID, 4, RGB(88, 88, 94));
-  HPEN volume_fill = CreatePen(PS_SOLID, 4, RGB(245, 245, 247));
-  HGDIOBJ volume_old = SelectObject(dc, volume_rest);
-  MoveToEx(dc, volume_left, centre, NULL);
-  LineTo(dc, volume.right, centre);
-  SelectObject(dc, volume_fill);
-  MoveToEx(dc, volume_left, centre, NULL);
-  LineTo(dc, volume_knob, centre);
-  SelectObject(dc, volume_old);
-  DeleteObject(volume_fill);
-  DeleteObject(volume_rest);
-  DeleteObject(light);
 }
 
 static LRESULT CALLBACK controls_proc(HWND hwnd, UINT message, WPARAM wparam,
@@ -681,7 +1093,7 @@ static LRESULT CALLBACK controls_proc(HWND hwnd, UINT message, WPARAM wparam,
     PAINTSTRUCT paint;
     HDC dc = BeginPaint(hwnd, &paint);
     if (app && app->bar_visible)
-      paint_controls(app, dc);
+      paint_controls(app);
     else {
       RECT client;
       GetClientRect(hwnd, &client);
@@ -693,6 +1105,22 @@ static LRESULT CALLBACK controls_proc(HWND hwnd, UINT message, WPARAM wparam,
   case WM_SETCURSOR:
     SetCursor(LoadCursor(NULL, IDC_ARROW));
     return TRUE;
+  case WM_NCHITTEST: {
+    /* The gradient covers the whole bottom strip: only the pills, timeline and
+     * volume take clicks; everything else falls through to the video. */
+    if (!app || !app->bar_visible)
+      return HTTRANSPARENT;
+    POINT point = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+    ScreenToClient(hwnd, &point);
+    if (PtInRect(&app->play_rect, point) ||
+        PtInRect(&app->back_rect, point) ||
+        PtInRect(&app->forward_rect, point) ||
+        PtInRect(&app->progress_rect, point) ||
+        PtInRect(&app->volume_rect, point) ||
+        PtInRect(&app->close_rect, point))
+      return HTCLIENT;
+    return HTTRANSPARENT;
+  }
   case WM_MOUSEMOVE: {
     if (!app)
       break;
@@ -709,8 +1137,18 @@ static LRESULT CALLBACK controls_proc(HWND hwnd, UINT message, WPARAM wparam,
       break;
     POINT point = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
     app->hide_at = now_ms() + 4000;
+    if (PtInRect(&app->close_rect, point)) {
+      DestroyWindow(app->window);
+      return 0;
+    }
     if (PtInRect(&app->play_rect, point)) {
       toggle_pause(app);
+    } else if (PtInRect(&app->back_rect, point)) {
+      seek_relative(app, -10.0);
+    } else if (PtInRect(&app->forward_rect, point)) {
+      seek_relative(app, 10.0);
+    } else if (PtInRect(&app->volume_mute_rect, point)) {
+      toggle_mute(app);
     } else if (PtInRect(&app->progress_rect, point)) {
       app->dragging = 1;
       SetCapture(hwnd);
@@ -735,7 +1173,30 @@ static LRESULT CALLBACK controls_proc(HWND hwnd, UINT message, WPARAM wparam,
   return DefWindowProcW(hwnd, message, wparam, lparam);
 }
 
+static void release_control_resources(App *app) {
+  if (!app)
+    return;
+  free_backdrop(app);
+  if (app->control_dc) {
+    DeleteDC(app->control_dc);
+    app->control_dc = NULL;
+  }
+  if (app->control_dib) {
+    DeleteObject(app->control_dib);
+    app->control_dib = NULL;
+  }
+  app->control_bits = NULL;
+  app->control_w = 0;
+  app->control_h = 0;
+  if (app->gdiplus_ready) {
+    GdiplusShutdown(app->gdiplus_token);
+    app->gdiplus_ready = FALSE;
+  }
+}
+
 static HWND create_controls(App *app) {
+  if (!ensure_player_gdiplus(app))
+    return NULL;
   HINSTANCE instance = GetModuleHandleW(NULL);
   static const wchar_t *class_name = L"AirPlayPlayerControls";
   WNDCLASSW class;
@@ -746,20 +1207,31 @@ static HWND create_controls(App *app) {
   class.hCursor = LoadCursor(NULL, IDC_ARROW);
   if (!RegisterClassW(&class) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
     return NULL;
-  /* Owned by the video window, so it stays above it without being topmost. */
-  return CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class_name, L" ",
-                         WS_POPUP, 0, 0, 0, 0, app->window, NULL, instance,
-                         NULL);
+  /* Owned by the video window, so it stays above it without being topmost.
+   * Layered: paint_controls supplies premultiplied alpha, and the panel is
+   * rounded instead of a rectangle. */
+  return CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+                         class_name, L" ", WS_POPUP, 0, 0, 1, 1,
+                         app->window, NULL, instance, NULL);
 }
 
 static void show_bar(App *app) {
   if (!app || !app->controls || !app->started || app->notice)
     return;
-  place_bar(app);
   if (!app->bar_visible) {
-    app->bar_visible = TRUE;
-    ShowWindow(app->controls, SW_SHOWNOACTIVATE);
+    /* Capture first: the panel window is still hidden, so the pixels under
+     * it are the video rather than the previous controls. */
+    RECT bar = bar_rect(app);
+    POINT origin = {0, 0};
+    ClientToScreen(app->window, &origin);
+    RECT capture = {origin.x + bar.left, origin.y + bar.top,
+                    origin.x + bar.right, origin.y + bar.bottom};
+    capture_backdrop(app, capture);
   }
+  app->bar_visible = TRUE;
+  place_bar(app);
+  paint_controls(app);
+  ShowWindow(app->controls, SW_SHOWNOACTIVATE);
   app->hide_at = now_ms() + 4000;
   SetCursor(LoadCursor(NULL, IDC_ARROW));
   InvalidateRect(app->controls, NULL, TRUE);
@@ -842,7 +1314,6 @@ static HWND create_window(App *app, const wchar_t *title) {
   app->title_font = make_font(24, FW_SEMIBOLD);
   app->body_font = make_font(14, FW_NORMAL);
   app->hint_font = make_font(10, FW_NORMAL);
-  app->bar_font = make_font(11, FW_NORMAL);
   app->controls = create_controls(app);
   /* Paint the mark now: the main loop starts a few milliseconds later, and
    * the window must never sit there unpainted. */
@@ -1126,9 +1597,11 @@ static gboolean bus_message(GstBus *bus, GstMessage *message, gpointer data) {
     const GstStructure *structure = gst_message_get_structure(message);
     const gchar *name = gst_structure_get_name(structure);
     if (!strcmp(name, "dexp-pause")) {
-      gst_element_set_state(app->pipeline, GST_STATE_PAUSED);
+      set_paused(app, TRUE);
+      show_bar(app);
     } else if (!strcmp(name, "dexp-resume")) {
-      gst_element_set_state(app->pipeline, GST_STATE_PLAYING);
+      set_paused(app, FALSE);
+      show_bar(app);
     } else if (!strcmp(name, "dexp-seek")) {
       gdouble seconds = 0.0;
       gst_structure_get_double(structure, "seconds", &seconds);
@@ -1253,14 +1726,15 @@ static int run_notice(const char *code) {
   fflush(stdout);
   g_main_loop_run(app.loop);
   g_main_loop_unref(app.loop);
+  if (app.window)
+    DestroyWindow(app.window);
+  release_control_resources(&app);
   if (app.title_font)
     DeleteObject(app.title_font);
   if (app.body_font)
     DeleteObject(app.body_font);
   if (app.hint_font)
     DeleteObject(app.hint_font);
-  if (app.bar_font)
-    DeleteObject(app.bar_font);
   return 0;
 }
 
@@ -1391,13 +1865,12 @@ int main(int argc, char **argv) {
   g_main_loop_unref(app.loop);
   if (app.window)
     DestroyWindow(app.window);
+  release_control_resources(&app);
   if (app.title_font)
     DeleteObject(app.title_font);
   if (app.body_font)
     DeleteObject(app.body_font);
   if (app.hint_font)
     DeleteObject(app.hint_font);
-  if (app.bar_font)
-    DeleteObject(app.bar_font);
   return 0;
 }
