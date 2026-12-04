@@ -10,7 +10,7 @@ The shared overlay is `wallpaper/native/overlay.c`: one owned, click-through, no
 
 The digits are this repository's own rounded vector paths, not an Apple font. The transition is a per-character vertical roll with a short motion-blur exposure, clipped to the time line. The iOS 27 `ClockPoster` components found in the extracted materials show a rolling/time-transition design, but the macOS duration and exact curves were not established; the default 560 ms is a tunable approximation, not a confirmed Apple value. Verify the appearance against the supplied reference; do not claim exact visual matching.
 
-The user's visual reference has a centered date above large time near the top of the screen, with a bright translucent appearance. The attached screenshot was supplied in chat; it is not included in this repository. Verify multi-monitor/DPI and clock formatting, and make any necessary corrections. Ensure the clock is absent from the paused desktop and never takes focus.
+The user's visual reference has a centered date above large time near the top of the screen, with a bright translucent appearance. It is reproduced on the left of `docs/overlay/clock-comparison.png`; the right side is this repository's own render. Multi-monitor/DPI and clock formatting still need a live check. The clock is absent from the paused desktop and the overlay never takes focus.
 
 ## Verification
 
