@@ -16,21 +16,13 @@ use wallpaper_core::control::ControlCommand;
 use wallpaper_core::engine::{Command, Engine, EngineConfig, Event, HostState, Layer, SAVER_EASE_MS};
 
 extern "C" {
-    fn clock_create(owner: isize, x: i32, y: i32, width: i32, height: i32) -> isize;
-    fn clock_show(hwnd: isize, show: i32);
-    fn clock_destroy(hwnd: isize);
-}
-
-fn load_clock_font() {
-    static FONT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    FONT.get_or_init(|| {
-        static DATA: &[u8] = include_bytes!("../assets/Inter.ttf");
-        let mut count = 0u32;
-        let handle = unsafe { windows::Win32::Graphics::Gdi::AddFontMemResourceEx(
-            DATA.as_ptr().cast(), DATA.len() as u32, None, &mut count,
-        ) };
-        handle.0 as usize
-    });
+    /// The clock face is an overlay of the video output: it is drawn into the
+    /// saver's frame, on the decoder's device, over the picture it refracts.
+    fn clock_create(video: isize) -> isize;
+    fn clock_attach(clock: isize, video: isize);
+    fn clock_show(clock: isize, show: i32);
+    fn clock_set_probe(clock: isize, bgra: *const u8, width: i32, height: i32);
+    fn clock_destroy(clock: isize);
 }
 use wallpaper_core::monitor::MonitorRect;
 use wallpaper_core::status::EngineStatus;
@@ -449,7 +441,9 @@ struct Surface {
     /// The saver window for this monitor: created once, topmost, never
     /// activated, and only ever shown or hidden.
     saver: HWND,
-    clock: HWND,
+    /// The clock face overlay (see `native/clock.c`); it draws into the saver's
+    /// frame, so it is attached to the decoder rather than to a window.
+    clock: isize,
     rect: MonitorRect,
     video: Option<Video>,
     still: Option<Still>,
@@ -484,8 +478,6 @@ impl Surface {
         } else {
             HWND(0)
         };
-        load_clock_font();
-        let clock = HWND(unsafe { clock_create(saver.0, rect.x, rect.y, rect.w, rect.h) });
         // One decoder for both surfaces: the desktop window and the saver
         // window present the same decoded frame, so the saver is never ahead
         // of or behind the wallpaper.
@@ -493,6 +485,9 @@ impl Surface {
             Video::new(hwnd, saver, rect.w, rect.h).ok()
         } else {
             None
+        };
+        let clock = unsafe {
+            clock_create(video.as_ref().map_or(0, |video| video.raw() as isize))
         };
         Surface {
             hwnd,
@@ -535,7 +530,11 @@ impl Surface {
 
     fn ensure_video(&mut self) -> Result<&mut Video, String> {
         if self.video.is_none() {
-            self.video = Some(Video::new(self.hwnd, self.saver, self.rect.w, self.rect.h)?);
+            let video = Video::new(self.hwnd, self.saver, self.rect.w, self.rect.h)?;
+            // A rebuilt decoder gets the face back, so the clock survives a
+            // pipeline that had to be reopened.
+            unsafe { clock_attach(self.clock, video.raw() as isize) };
+            self.video = Some(video);
         }
         self.video
             .as_mut()
@@ -631,7 +630,7 @@ impl Surface {
             return;
         }
         self.saver_shown = true;
-        unsafe { clock_show(self.clock.0, 1); }
+        unsafe { clock_show(self.clock, 1); }
         if let Some(video) = &mut self.video {
             video.saver_enabled(true);
         }
@@ -640,22 +639,60 @@ impl Surface {
         desktop::flush_composition();
     }
 
+    /// Paints the saver surface of a still pack.
+    ///
+    /// The picture is composed by the still surface, then presented through the
+    /// video output's saver chain instead of GDI, which is what lets the glass
+    /// clock draw on it: the face is an overlay of that chain, so a GDI-painted
+    /// saver would have no clock at all. The composed pixels are handed to the
+    /// face as its light probe too, because a still presents too few frames for
+    /// the engine's own readback to settle.
+    fn paint_saver_still(&mut self) {
+        if self.saver.0 == 0 {
+            return;
+        }
+        let Some((base, over)) = self.still_pair.clone() else {
+            return;
+        };
+        if self.saver_still.is_none() {
+            self.saver_still = Still::new(self.saver, self.rect.w, self.rect.h).ok();
+        }
+        let weight = self.still_weight;
+        let Some(still) = &mut self.saver_still else {
+            return;
+        };
+        if still.set(&base, Some(&over)).is_err() {
+            return;
+        }
+        let (pixels, width, height) = still.compose(weight);
+        let presented = match &mut self.video {
+            Some(video) => {
+                // The face is part of this frame, so the saver has to be
+                // marked as on screen before the frame is presented.
+                video.saver_enabled(true);
+                unsafe { clock_set_probe(self.clock, pixels, width, height) };
+                video.present_still(pixels, width, height)
+            }
+            None => false,
+        };
+        if !presented {
+            if let Some(video) = &mut self.video {
+                video.saver_enabled(false);
+            }
+            still.render(weight);
+        }
+    }
+
     fn show_saver_still(&mut self) {
         if self.saver.0 == 0 {
             return;
         }
-        if self.saver_still.is_none() {
-            self.saver_still = Still::new(self.saver, self.rect.w, self.rect.h).ok();
-        }
-        if let Some(still) = &mut self.saver_still {
-            if let Some((base, over)) = self.still_pair.clone() {
-                let _ = still.set(&base, Some(&over));
-                still.render(self.still_weight);
-            }
-        }
+        // Shown before the first paint: that frame is the only one a still
+        // presents, and it has to carry the face.
+        unsafe { clock_show(self.clock, 1); }
+        self.paint_saver_still();
         desktop::show_saver(self.saver, self.rect, true);
         self.saver_shown = true;
-        unsafe { clock_show(self.clock.0, 1); }
     }
 
     /// Hides the saver. Nothing is reparented and the wallpaper window keeps
@@ -668,7 +705,7 @@ impl Surface {
             .map(|video| video.frame_ms())
             .filter(|at| *at > 0.0);
         if self.saver_shown {
-            unsafe { clock_show(self.clock.0, 0); }
+            unsafe { clock_show(self.clock, 0); }
             desktop::show_saver(self.saver, self.rect, false);
             self.saver_shown = false;
         }
@@ -1249,6 +1286,11 @@ impl Host {
                 Command::Still { base, over } => {
                     let mut failure = None;
                     for surface in &mut self.surfaces {
+                        // A pack of pictures paints the wallpaper window with
+                        // GDI, which a leftover video swap chain would hide.
+                        if let Some(video) = &mut surface.video {
+                            video.drop_desktop();
+                        }
                         match surface.ensure_still() {
                             Ok(still) => {
                                 if let Err(error) = still.set(&base, Some(&over)) {
@@ -1263,6 +1305,9 @@ impl Host {
                         if let Some(still) = &mut surface.still {
                             still.render(0.0);
                         }
+                        if surface.saver_shown {
+                            surface.paint_saver_still();
+                        }
                     }
                     if let Some(error) = failure {
                         self.video_error = error.clone();
@@ -1274,12 +1319,10 @@ impl Host {
                         if let Some(still) = &mut surface.still {
                             still.render(weight);
                         }
-                        if surface.saver_shown {
-                            if let Some(still) = &mut surface.saver_still {
-                                still.render(weight);
-                            }
-                        }
                         surface.still_weight = weight;
+                        if surface.saver_shown {
+                            surface.paint_saver_still();
+                        }
                     }
                 }
                 Command::SaveStore(store) => {
@@ -1526,7 +1569,7 @@ impl Host {
             surface.video = None;
             surface.still = None;
             surface.saver_still = None;
-            unsafe { clock_destroy(surface.clock.0); }
+            unsafe { clock_destroy(surface.clock); }
             desktop::destroy(surface.saver);
             desktop::destroy(surface.hwnd);
         }
@@ -1593,7 +1636,7 @@ impl Host {
             surface.video = None;
             surface.still = None;
             surface.saver_still = None;
-            unsafe { clock_destroy(surface.clock.0); }
+            unsafe { clock_destroy(surface.clock); }
             desktop::destroy(surface.saver);
             desktop::destroy(surface.hwnd);
         }

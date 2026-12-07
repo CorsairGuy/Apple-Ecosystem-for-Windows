@@ -228,7 +228,7 @@ const char *still_base(const Still *still) {
   return still ? still->base.path : "";
 }
 
-void still_render(Still *still, double weight) {
+void still_compose(Still *still, double weight) {
   if (!still || !still->base.loaded) return;
   if (weight < 0.0) weight = 0.0;
   if (weight > 1.0) weight = 1.0;
@@ -243,6 +243,18 @@ void still_render(Still *still, double weight) {
     AlphaBlend(still->back, 0, 0, still->width, still->height, still->over.dc,
                0, 0, still->width, still->height, blend);
   }
+}
+
+const unsigned char *still_pixels(const Still *still, int *width, int *height) {
+  if (!still || !still->base.loaded || !still->back_bits) return NULL;
+  if (width) *width = still->width;
+  if (height) *height = still->height;
+  return (const unsigned char *)still->back_bits;
+}
+
+void still_render(Still *still, double weight) {
+  if (!still || !still->base.loaded) return;
+  still_compose(still, weight);
   if (!still->window) return;
   HDC dc = GetDC(still->window);
   if (dc) {

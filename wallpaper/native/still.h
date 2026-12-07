@@ -20,7 +20,14 @@ void still_free(Still *still);
  * `over` may be NULL. Returns 0 on a decode error. */
 int still_set(Still *still, const char *base, const char *over,
                  char *error, int cap);
-/* Composites base with over at `weight` and paints the window. */
+/* Composites base with over at `weight` into the still's own buffer, without
+ * painting a window: a surface presented on the GPU paints the composite
+ * itself, so the glass clock can be drawn over it. */
+void still_compose(Still *still, double weight);
+/* The composited BGRA pixels, top row first, and the surface size. Valid after
+ * a compose or render, and until the pictures are changed. */
+const unsigned char *still_pixels(const Still *still, int *width, int *height);
+/* Composites and paints the window. */
 void still_render(Still *still, double weight);
 /* Writes the last composite as a PNG, for inspecting a pack without a
  * desktop (the session can be locked, or the surface hidden). */

@@ -37,6 +37,13 @@ extern "C" {
     ) -> *mut VideoOpaque;
     pub fn video_saver_enabled(video: *mut VideoOpaque, enabled: c_int);
     pub fn video_saver_ready(video: *const VideoOpaque) -> c_int;
+    pub fn video_drop_desktop(video: *mut VideoOpaque);
+    pub fn video_present_still(
+        video: *mut VideoOpaque,
+        bgra: *const u8,
+        width: c_int,
+        height: c_int,
+    ) -> c_int;
     pub fn video_presented(video: *const VideoOpaque) -> c_int;
     pub fn video_free(video: *mut VideoOpaque);
     pub fn video_open(
@@ -103,6 +110,12 @@ extern "C" {
         cap: c_int,
     ) -> c_int;
     pub fn still_render(still: *mut StillOpaque, weight: c_double);
+    pub fn still_compose(still: *mut StillOpaque, weight: c_double);
+    pub fn still_pixels(
+        still: *const StillOpaque,
+        width: *mut c_int,
+        height: *mut c_int,
+    ) -> *const u8;
     pub fn still_ready(still: *const StillOpaque) -> c_int;
     pub fn still_base(still: *const StillOpaque) -> *const c_char;
 
@@ -171,6 +184,12 @@ pub struct Video {
 unsafe impl Send for Video {}
 
 impl Video {
+    /// The opaque handle, for native code that registers itself with the
+    /// output (the clock face draws into the saver's frame).
+    pub fn raw(&self) -> *mut VideoOpaque {
+        self.raw
+    }
+
     /// One decoder per monitor: the wallpaper window and the saver window are
     /// two surfaces of the same decoded frame.
     pub fn new(window: HWND, saver: HWND, width: i32, height: i32) -> Result<Video, String> {
@@ -198,6 +217,18 @@ impl Video {
     /// The saver surface already holds a presented frame.
     pub fn saver_ready(&self) -> bool {
         unsafe { video_saver_ready(self.raw) != 0 }
+    }
+
+    /// Releases the swap chain that owns the wallpaper window's client area,
+    /// so a still can be painted there with GDI again.
+    pub fn drop_desktop(&mut self) {
+        unsafe { video_drop_desktop(self.raw) }
+    }
+
+    /// Presents a still pack's composed picture on the saver surface, so the
+    /// clock face has a frame to draw on and refract.
+    pub fn present_still(&mut self, pixels: *const u8, width: i32, height: i32) -> bool {
+        unsafe { video_present_still(self.raw, pixels, width, height) != 0 }
     }
 
     /// Frames presented to the desktop surface.
@@ -378,6 +409,17 @@ impl Still {
 
     pub fn render(&mut self, weight: f64) {
         unsafe { still_render(self.raw, weight) }
+    }
+
+    /// Composes base with over at `weight` without painting a window, and
+    /// returns the composed BGRA pixels with their size. The pixels stay valid
+    /// until the still is changed or dropped.
+    pub fn compose(&mut self, weight: f64) -> (*const u8, i32, i32) {
+        unsafe { still_compose(self.raw, weight) };
+        let mut width = 0;
+        let mut height = 0;
+        let pixels = unsafe { still_pixels(self.raw, &mut width, &mut height) };
+        (pixels, width, height)
     }
 
     pub fn ready(&self) -> bool {

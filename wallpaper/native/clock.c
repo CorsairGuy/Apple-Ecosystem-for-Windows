@@ -1,117 +1,166 @@
-/* Non-activating, per-monitor saver clock. Glyphs are rasterized into a
- * premultiplied layered surface; the wallpaper video itself is untouched. */
+/* The saver clock: the Liquid Glass V2 face, drawn into the saver's frame.
+ *
+ * It used to be a layered window of its own that painted white text with GDI
+ * over the wallpaper, with no glass under the glyphs. It is now an overlay of
+ * the video output: the decoded picture is copied into the saver's swap chain,
+ * the face is drawn over it, and only then is that frame presented. So the
+ * plates refract the picture they are shown on, the pixels under the glass are
+ * the same pixels as around it, and no part of the face leaves the GPU.
+ *
+ * The face itself (both plates and the time on top of them) comes from
+ * glass_clock.c, the same module the preview draws, so the lock screen shows
+ * the preview's frame and not a second approximation of it.
+ *
+ * The face belongs to the saver alone. The wallpaper surface is presented
+ * without an overlay, and the saver's own chain is only painted while its
+ * window is on screen, so the desktop never shows a clock.
+ *
+ * The surface is the monitor, not a small window: glass_clock lays the face out
+ * in fractions of the surface height, the way the reference does for a
+ * full-screen clock. Registering happens when the decoder exists, because the
+ * overlay can only run on the device the frames are decoded with.
+ */
 #define UNICODE
 #define _UNICODE
+#ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0A00
-#include <windows.h>
-#include <wchar.h>
+#endif
+
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-typedef struct {
-  int x, y, w, h;
-  wchar_t current[40], previous[40], date[128];
-  ULONGLONG changed;
-  int initialized;
+#include "clock.h"
+#include "glass_clock.h"
+#include "glass_v2.h"
+#include "video.h"
+
+typedef struct Clock {
+  /* The video output the face is registered with; NULL until it exists. */
+  void *video;
+  int shown;
+  /* Created on the first frame it draws, from that frame's device. */
+  GlassClock *glass;
+  GlassV2Material material;
+  int attempted;
+  /* The picture handed over for the next frame's probe, while the face has no
+   * engine to give it to yet; NULL when there is nothing waiting. See
+   * clock_set_probe. */
+  const unsigned char *probe;
+  int probe_width, probe_height;
+  unsigned long long draws;
+  char error[256];
 } Clock;
 
-static void mask_text(HDC dc, int w, int h, const wchar_t *date,
-                      const wchar_t *time) {
-  RECT all = {0, 0, w, h};
-  HBRUSH black = CreateSolidBrush(RGB(0, 0, 0));
-  FillRect(dc, &all, black); DeleteObject(black);
-  SetBkMode(dc, TRANSPARENT); SetTextColor(dc, RGB(255,255,255));
-  int big = h * 62 / 100, small = h * 14 / 100;
-  HFONT label = CreateFontW(-small, 0, 0, 0, FW_MEDIUM, FALSE, FALSE, FALSE,
-      DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-      ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Inter");
-  HFONT clock = CreateFontW(-big, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
-      DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-      ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Inter");
-  HGDIOBJ original = SelectObject(dc, label);
-  RECT date_rect = {0, h * 3 / 100, w, h * 25 / 100};
-  DrawTextW(dc, date, -1, &date_rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-  SelectObject(dc, clock);
-  RECT time_rect = {0, h * 19 / 100, w, h * 98 / 100};
-  DrawTextW(dc, time, -1, &time_rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-  SelectObject(dc, original); DeleteObject(clock); DeleteObject(label);
-}
+/* ---------------------------------------------------------------- face -- */
 
-static void paint_clock(HWND hwnd, Clock *c, int animate) {
-  SYSTEMTIME now; GetLocalTime(&now);
-  wchar_t time[40] = {0}, date[128] = {0};
-  GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, &now, NULL, time, 40);
-  GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &now, L"dddd, d MMMM", date, 128, NULL);
-  if (!c->initialized) { wcscpy(c->current,time); wcscpy(c->previous,time); c->initialized=1; }
-  if (wcscmp(time,c->current)) {
-    wcscpy(c->previous,c->current); wcscpy(c->current,time); c->changed=GetTickCount64();
+int clock_render(void *handle, ID3D11Texture2D *target, int width, int height,
+                 double time) {
+  Clock *clock = (Clock *)handle;
+  if (!clock || !clock->shown || !target || width < 2 || height < 2) return 0;
+  if (!clock->glass && !clock->attempted) {
+    clock->attempted = 1;
+    ID3D11Device *device = NULL;
+    ID3D11DeviceContext *context = NULL;
+    target->lpVtbl->GetDevice(target, &device);
+    if (device) device->lpVtbl->GetImmediateContext(device, &context);
+    if (device && context) clock->glass = glass_clock_create(device, context);
+    if (!glass_clock_ready(clock->glass))
+      snprintf(clock->error, sizeof clock->error, "%s",
+               clock->glass ? glass_clock_error(clock->glass)
+                            : "no device for the clock face");
+    if (context) context->lpVtbl->Release(context);
+    if (device) device->lpVtbl->Release(device);
   }
-  int changed = wcscmp(date,c->date) != 0;
-  if (changed) wcscpy(c->date,date);
-  ULONGLONG elapsed = c->changed ? GetTickCount64()-c->changed : 1000;
-  if (animate && !changed && !c->changed) return;
-  if (elapsed >= 420) { wcscpy(c->previous,c->current); c->changed=0; }
-  HDC screen=GetDC(NULL), a=CreateCompatibleDC(screen), b=CreateCompatibleDC(screen);
-  BITMAPINFO bi; memset(&bi,0,sizeof bi); bi.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
-  bi.bmiHeader.biWidth=c->w; bi.bmiHeader.biHeight=-c->h; bi.bmiHeader.biPlanes=1;
-  bi.bmiHeader.biBitCount=32; bi.bmiHeader.biCompression=BI_RGB;
-  unsigned char *pa=NULL,*pb=NULL;
-  HBITMAP ba=CreateDIBSection(screen,&bi,DIB_RGB_COLORS,(void**)&pa,NULL,0);
-  HBITMAP bb=CreateDIBSection(screen,&bi,DIB_RGB_COLORS,(void**)&pb,NULL,0);
-  if (!ba || !bb || !pa || !pb) goto cleanup;
-  HGDIOBJ oa=SelectObject(a,ba), ob=SelectObject(b,bb);
-  mask_text(a,c->w,c->h,c->date,c->current);
-  mask_text(b,c->w,c->h,c->date,c->previous);
-  GdiFlush();
-  double t = elapsed >= 420 ? 1.0 : (double)elapsed / 420.0;
-  t=t*t*(3.0-2.0*t);
-  for (size_t i=0, n=(size_t)c->w*c->h; i<n; i++) {
-    unsigned char alpha=(unsigned char)(pa[4*i]*t+pb[4*i]*(1.0-t));
-    /* Date is white; the large digits have a subtle cool silver gradient. */
-    int y=(int)(i/(size_t)c->w);
-    if (y >= c->h*19/100) alpha=(unsigned char)((unsigned int)alpha*190/255);
-    int shade=y < c->h*19/100 ? 255 : 255 - 22*(y-c->h*19/100)/(c->h*81/100+1);
-    pa[4*i]=(unsigned char)(alpha*(shade+255)/2/255);
-    pa[4*i+1]=(unsigned char)(alpha*(shade+248)/2/255);
-    pa[4*i+2]=(unsigned char)(alpha*shade/255);
-    pa[4*i+3]=alpha;
+  if (!glass_clock_ready(clock->glass)) return 0;
+  /* The engine samples the light gradient of the frame it draws; a picture
+   * handed over before the engine existed is applied now, on the first frame
+   * that has one. */
+  if (clock->probe) {
+    glass_clock_set_probe(clock->glass, clock->probe, clock->probe_width,
+                          clock->probe_height);
+    clock->probe = NULL;
   }
-  POINT dst={c->x,c->y}, src={0,0}; SIZE size={c->w,c->h};
-  BLENDFUNCTION blend={AC_SRC_OVER,0,255,AC_SRC_ALPHA};
-  UpdateLayeredWindow(hwnd,screen,&dst,&size,a,&src,0,&blend,ULW_ALPHA);
-  SelectObject(a,oa); SelectObject(b,ob);
-cleanup:
-  if(ba) DeleteObject(ba); if(bb) DeleteObject(bb);
-  if(a) DeleteDC(a); if(b) DeleteDC(b); if(screen) ReleaseDC(NULL,screen);
+  if (!glass_clock_draw(clock->glass, target, width, height, &clock->material,
+                        time, 1))
+    return 0;
+  clock->draws++;
+  return 1;
 }
 
-static LRESULT CALLBACK clock_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp) {
-  Clock *c=(Clock*)GetWindowLongPtrW(hwnd,GWLP_USERDATA);
-  if(msg==WM_NCCREATE) { c=(Clock*)((CREATESTRUCTW*)lp)->lpCreateParams; SetWindowLongPtrW(hwnd,GWLP_USERDATA,(LONG_PTR)c); }
-  if(msg==WM_TIMER && c) { paint_clock(hwnd,c,1); return 0; }
-  if(msg==WM_NCHITTEST) return HTTRANSPARENT;
-  if(msg==WM_ERASEBKGND) return 1;
-  if(msg==WM_DESTROY) { KillTimer(hwnd,1); free(c); SetWindowLongPtrW(hwnd,GWLP_USERDATA,0); return 0; }
-  return DefWindowProcW(hwnd,msg,wp,lp);
+/* The callback video.c runs between the frame copy and the present. */
+static int clock_overlay(void *user, ID3D11Texture2D *target, int width,
+                         int height, double time) {
+  return clock_render(user, target, width, height, time);
 }
 
-HWND clock_create(HWND owner,int x,int y,int width,int height) {
-  HINSTANCE instance=GetModuleHandleW(NULL);
-  WNDCLASSW cls={0}; cls.lpfnWndProc=clock_proc; cls.hInstance=instance; cls.lpszClassName=L"AppleEcosystemSaverClock";
-  RegisterClassW(&cls);
-  Clock *c=calloc(1,sizeof *c); if(!c) return NULL;
-  c->w=width*3/4; c->h=height*20/100; c->x=x+(width-c->w)/2; c->y=y+height*7/100;
-  HWND hwnd=CreateWindowExW(WS_EX_LAYERED|WS_EX_TRANSPARENT|WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW,
-      cls.lpszClassName,L"Saver clock",WS_POPUP,c->x,c->y,c->w,c->h,owner,NULL,instance,c);
-  if(!hwnd) { free(c); return NULL; }
-  paint_clock(hwnd,c,0); SetTimer(hwnd,1,33,NULL); return hwnd;
+/* --------------------------------------------------------------- clock -- */
+
+void clock_attach(void *handle, void *video) {
+  Clock *clock = (Clock *)handle;
+  if (!clock || clock->video == video) return;
+  if (clock->video) video_set_saver_overlay((Video *)clock->video, NULL, NULL);
+  clock->video = video;
+  /* A different decoder is a different device and context, so the face's
+   * shaders, textures and views belong to the one that just went away. They are
+   * rebuilt from the first frame of the new decoder. */
+  if (clock->glass) glass_clock_destroy(clock->glass);
+  clock->glass = NULL;
+  clock->attempted = 0;
+  clock->draws = 0;
+  clock->probe = NULL;
+  if (video) video_set_saver_overlay((Video *)video, clock_overlay, clock);
 }
 
-void clock_show(HWND hwnd,int show) {
-  if(!hwnd) return;
-  if(show) { Clock *c=(Clock*)GetWindowLongPtrW(hwnd,GWLP_USERDATA); if(c) paint_clock(hwnd,c,0);
-    SetWindowPos(hwnd,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW); }
-  else ShowWindow(hwnd,SW_HIDE);
+void *clock_create(void *video) {
+  Clock *clock = (Clock *)calloc(1, sizeof *clock);
+  if (!clock) return NULL;
+  glass_v2_material_default(&clock->material);
+  clock_attach(clock, video);
+  return clock;
 }
 
-void clock_destroy(HWND hwnd) { if(hwnd) DestroyWindow(hwnd); }
+void clock_show(void *handle, int show) {
+  Clock *clock = (Clock *)handle;
+  if (!clock) return;
+  clock->shown = show ? 1 : 0;
+}
+
+void clock_set_probe(void *handle, const unsigned char *bgra, int width,
+                     int height) {
+  Clock *clock = (Clock *)handle;
+  if (!clock) return;
+  if (clock->glass && glass_clock_ready(clock->glass)) {
+    glass_clock_set_probe(clock->glass, bgra, width, height);
+    clock->probe = NULL;
+    return;
+  }
+  /* The first frame may not have created the engine yet. */
+  clock->probe = bgra && width > 0 && height > 0 ? bgra : NULL;
+  clock->probe_width = width;
+  clock->probe_height = height;
+}
+
+int clock_light(void *handle, int index, float out[2]) {
+  Clock *clock = (Clock *)handle;
+  if (!clock || !clock->glass) return 0;
+  return glass_clock_light(clock->glass, index, out);
+}
+
+const char *clock_error(void *handle) {
+  Clock *clock = (Clock *)handle;
+  return clock ? clock->error : "no clock";
+}
+
+unsigned long long clock_draws(void *handle) {
+  Clock *clock = (Clock *)handle;
+  return clock ? clock->draws : 0;
+}
+
+void clock_destroy(void *handle) {
+  Clock *clock = (Clock *)handle;
+  if (!clock) return;
+  clock_attach(clock, NULL);
+  if (clock->glass) glass_clock_destroy(clock->glass);
+  free(clock);
+}

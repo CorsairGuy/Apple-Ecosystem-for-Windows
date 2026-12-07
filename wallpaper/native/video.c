@@ -182,6 +182,10 @@ struct Video {
   IDXGIFactory2 *factory;
   IDXGISwapChain1 *desktop_chain;
   IDXGISwapChain1 *saver_chain;
+  /* A still pack's composed picture, uploaded per paint and presented on the
+   * saver chain so the clock can be drawn over it. */
+  ID3D11Texture2D *still_texture;
+  int still_width, still_height;
   CompDevice *composition;
   CompTarget *saver_target;
   CompVisual *saver_visual;
@@ -192,6 +196,10 @@ struct Video {
   int saver_enabled;
   gint presented;
   gint saver_frames;
+  /* Drawn into the saver's back buffer before it is presented: the clock face,
+   * whose glass has to refract the frame it is shown on. */
+  VideoSaverOverlay overlay;
+  void *overlay_user;
   char present_error[256];
 
   char error[512];
@@ -307,6 +315,11 @@ static void release_presenter(Video *v) {
     v->desktop_chain->lpVtbl->Release(v->desktop_chain);
     v->desktop_chain = NULL;
   }
+  if (v->still_texture) {
+    v->still_texture->lpVtbl->Release(v->still_texture);
+    v->still_texture = NULL;
+    v->still_width = v->still_height = 0;
+  }
   if (v->saver_visual) {
     v->saver_visual->lpVtbl->Release(v->saver_visual);
     v->saver_visual = NULL;
@@ -362,7 +375,7 @@ static void presenter_failure(Video *v, const char *step, HRESULT hr) {
  * content for a visual and can therefore hold a frame while its window is
  * hidden. */
 static int create_presenter(Video *v, GstD3D11Device *device, int width,
-                            int height) {
+                            int height, int desktop_surface) {
   release_presenter(v);
   if (!device || width <= 0 || height <= 0) {
     snprintf(v->present_error, sizeof v->present_error,
@@ -389,13 +402,18 @@ static int create_presenter(Video *v, GstD3D11Device *device, int width,
 
   DXGI_SWAP_CHAIN_DESC1 desc;
   swap_chain_desc(&desc, width, height);
-  hr = v->factory->lpVtbl->CreateSwapChainForHwnd(
-      v->factory, (IUnknown *)v->device, v->desktop, &desc, NULL, NULL,
-      &v->desktop_chain);
-  if (FAILED(hr) || !v->desktop_chain) {
-    presenter_failure(v, "the desktop swap chain", hr);
-    release_presenter(v);
-    return 0;
+  /* A still pack paints the wallpaper window itself with GDI, so only the
+   * saver chain is built there; creating the desktop chain would put an empty
+   * swap chain over the picture. */
+  if (desktop_surface) {
+    hr = v->factory->lpVtbl->CreateSwapChainForHwnd(
+        v->factory, (IUnknown *)v->device, v->desktop, &desc, NULL, NULL,
+        &v->desktop_chain);
+    if (FAILED(hr) || !v->desktop_chain) {
+      presenter_failure(v, "the desktop swap chain", hr);
+      release_presenter(v);
+      return 0;
+    }
   }
 
   if (v->saver) {
@@ -466,11 +484,23 @@ static int create_presenter(Video *v, GstD3D11Device *device, int width,
   return 1;
 }
 
+static double monotonic_seconds(void) {
+  LARGE_INTEGER frequency, now;
+  QueryPerformanceFrequency(&frequency);
+  QueryPerformanceCounter(&now);
+  return frequency.QuadPart > 0
+             ? (double)now.QuadPart / (double)frequency.QuadPart
+             : 0.0;
+}
+
 /* Copies one decoded picture into a swap chain and presents it. The copy is a
  * GPU blit between two textures of the same size and format, so the frame the
- * desktop shows and the frame the saver shows are the same pixels. */
+ * desktop shows and the frame the saver shows are the same pixels. An overlay
+ * draws into the back buffer between the copy and the present, which is what
+ * puts it on this frame and lets it sample this frame. */
 static int present_into(Video *v, IDXGISwapChain1 *chain, ID3D11Resource *source,
-                        guint subresource, int wait) {
+                        guint subresource, int wait, VideoSaverOverlay overlay,
+                        void *overlay_user) {
   if (!chain) return 0;
   ID3D11Texture2D *back = NULL;
   HRESULT hr = chain->lpVtbl->GetBuffer(chain, 0, &kIidD3D11Texture2D,
@@ -479,10 +509,18 @@ static int present_into(Video *v, IDXGISwapChain1 *chain, ID3D11Resource *source
   v->context->lpVtbl->CopySubresourceRegion(v->context, (ID3D11Resource *)back,
                                             0, 0, 0, 0, source, subresource,
                                             NULL);
+  if (overlay)
+    overlay(overlay_user, back, v->width, v->height, monotonic_seconds());
   back->lpVtbl->Release(back);
   hr = chain->lpVtbl->Present(chain, wait ? 1 : 0, 0);
   /* DXGI_STATUS_OCCLUDED is normal for a window that is not on screen. */
   return hr == S_OK || hr == DXGI_STATUS_OCCLUDED;
+}
+
+void video_set_saver_overlay(Video *v, VideoSaverOverlay draw, void *user) {
+  if (!v) return;
+  v->overlay = draw;
+  v->overlay_user = user;
 }
 
 static void present_sample(Video *v, GstSample *sample) {
@@ -502,24 +540,116 @@ static void present_sample(Video *v, GstSample *sample) {
   GstD3D11Memory *d3d_memory = (GstD3D11Memory *)memory;
   if (!v->desktop_chain || width != v->width || height != v->height) {
     ensure_com();
-    if (!create_presenter(v, d3d_memory->device, width, height)) return;
+    if (!create_presenter(v, d3d_memory->device, width, height, 1)) return;
   }
   ID3D11Resource *texture =
       gst_d3d11_memory_get_resource_handle(d3d_memory);
   guint subresource = gst_d3d11_memory_get_subresource_index(d3d_memory);
   if (texture && v->context) {
     gst_d3d11_device_lock(v->gst_device);
-    present_into(v, v->desktop_chain, texture, subresource, 1);
-    /* A composition swap chain is presented to DirectComposition, not to a
+    /* The wallpaper surface never carries an overlay: the clock face belongs
+     * to the saver alone. */
+    present_into(v, v->desktop_chain, texture, subresource, 1, NULL, NULL);
+    /* One more gate for the face: the saver surface has to be on screen. Its
+     * chain is fed while the window is hidden, so without this a face left
+     * registered would keep painting a picture nobody is looking at.
+     * A composition swap chain is presented to DirectComposition, not to a
      * window, so it keeps the current frame while the saver window is hidden.
      * The waiter is not used there: the desktop present already paced the
      * frame against the refresh, and a second vblank wait would halve it. */
-    int saver_presented =
-        present_into(v, v->saver_chain, texture, subresource, 0);
+    int saver_presented = present_into(
+        v, v->saver_chain, texture, subresource, 0,
+        v->saver_enabled ? v->overlay : NULL, v->overlay_user);
     gst_d3d11_device_unlock(v->gst_device);
     g_atomic_int_inc(&v->presented);
     if (saver_presented) g_atomic_int_inc(&v->saver_frames);
   }
+}
+
+void video_drop_desktop(Video *v) {
+  if (!v) return;
+  if (v->gst_device) gst_d3d11_device_lock(v->gst_device);
+  /* The swap chain owns the window's client area while it exists, so a still
+   * painted with GDI underneath it would never be seen. */
+  if (v->desktop_chain) {
+    v->desktop_chain->lpVtbl->Release(v->desktop_chain);
+    v->desktop_chain = NULL;
+  }
+  if (v->gst_device) gst_d3d11_device_unlock(v->gst_device);
+}
+
+/* Presents one picture that did not come from a decoder: a still pack's
+ * composed wallpaper. Only the saver chain is built and fed, because the
+ * wallpaper window paints that same picture itself. Going through this chain
+ * instead of GDI is what keeps the glass clock on a still pack's saver: the
+ * overlay draws into the back buffer over the picture it refracts, exactly as
+ * it does on a clip. */
+int video_present_still(Video *v, const unsigned char *bgra, int width,
+                        int height) {
+  if (!v || !bgra || width < 1 || height < 1) return 0;
+  if (!v->device || !v->saver_chain || v->width != width ||
+      v->height != height) {
+    /* No decoder has run, so the device has to come from GStreamer rather than
+     * from a sample. */
+    GstD3D11Device *device =
+        v->gst_device ? gst_object_ref(v->gst_device) : NULL;
+    if (!device) {
+      device = gst_d3d11_device_new(0, D3D11_CREATE_DEVICE_BGRA_SUPPORT);
+      if (!device) {
+        snprintf(v->present_error, sizeof v->present_error,
+                 "no Direct3D11 device for the still surface");
+        return 0;
+      }
+    }
+    ensure_com();
+    int ok = create_presenter(v, device, width, height, 0);
+    /* create_presenter holds its own reference. */
+    gst_object_unref(device);
+    if (!ok) return 0;
+  }
+
+  if (!v->still_texture || v->still_width != width ||
+      v->still_height != height) {
+    if (v->still_texture) {
+      v->still_texture->lpVtbl->Release(v->still_texture);
+      v->still_texture = NULL;
+    }
+    D3D11_TEXTURE2D_DESC desc;
+    memset(&desc, 0, sizeof desc);
+    desc.Width = (UINT)width;
+    desc.Height = (UINT)height;
+    desc.MipLevels = 1;
+    desc.ArraySize = 1;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    HRESULT create = v->device->lpVtbl->CreateTexture2D(v->device, &desc, NULL,
+                                                        &v->still_texture);
+    if (FAILED(create) || !v->still_texture) {
+      snprintf(v->present_error, sizeof v->present_error,
+               "the still texture was refused (0x%08lx)",
+               (unsigned long)create);
+      if (g_getenv("APPLE_VIDEO_TRACE"))
+        fprintf(stderr, "still: texture refused (0x%08lx)\n",
+                (unsigned long)create);
+      return 0;
+    }
+    v->still_width = width;
+    v->still_height = height;
+  }
+
+  v->context->lpVtbl->UpdateSubresource(v->context,
+                                        (ID3D11Resource *)v->still_texture, 0,
+                                        NULL, bgra, (UINT)width * 4, 0);
+
+  if (v->gst_device) gst_d3d11_device_lock(v->gst_device);
+  int presented = present_into(v, v->saver_chain,
+                               (ID3D11Resource *)v->still_texture, 0, 0,
+                               v->saver_enabled ? v->overlay : NULL,
+                               v->overlay_user);
+  if (v->gst_device) gst_d3d11_device_unlock(v->gst_device);
+  if (presented) g_atomic_int_inc(&v->saver_frames);
+  return presented;
 }
 
 /* A paused pipeline delivers its still picture as a preroll sample, not as a

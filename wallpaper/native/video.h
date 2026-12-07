@@ -10,6 +10,7 @@
 #define VIDEO_H
 
 #include <windows.h>
+#include <d3d11.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -73,6 +74,19 @@ int video_take_eos(Video *v, int slot);
 /* Forget pending EOS flags, e.g. from the slot that just faded out. */
 void video_clear_eos(Video *v);
 
+/* Gives the wallpaper window back to the caller: a swap chain bound to that
+ * window owns its client area, so a still painted with GDI would be hidden
+ * behind it. The saver surface is untouched. */
+void video_drop_desktop(Video *v);
+
+/* Presents one picture that did not come from a decoder (a still pack's
+ * composed wallpaper) on the saver surface, so the saver overlay draws on it
+ * like it does on a decoded frame. The wallpaper window is left alone: its
+ * still is painted by the caller. `bgra` is `width * height` bytes, top row
+ * first. Returns 1 when the saver surface was presented. */
+int video_present_still(Video *v, const unsigned char *bgra, int width,
+                        int height);
+
 /* Redraw the last presented frame. A Direct3D swap chain is not repainted by
  * Windows when the window is restacked or uncovered, so the saver asks for an
  * expose instead of leaving a stale or torn picture on screen. */
@@ -87,6 +101,18 @@ unsigned long long video_slot_presented(const Video *v, int slot);
 /* One diagnostic line: what the pipeline clock, the queue probe and the
  * element state report right now. */
 void video_stats(const Video *v, char *out, int cap);
+
+/* Called with the saver's back buffer after the decoded frame has been copied
+ * into it and before that buffer is presented, so whatever it draws lands on
+ * the very picture the saver shows. `width`/`height` are the surface size and
+ * `time` is seconds from QueryPerformanceCounter, monotonic. It runs on the
+ * streaming thread, with the D3D11 device locked, on every presented frame.
+ * Returning 0 means nothing was drawn. */
+typedef int (*VideoSaverOverlay)(void *user, ID3D11Texture2D *target, int width,
+                                 int height, double time);
+/* Sets (or with a NULL callback removes) the saver overlay. Register it before
+ * playback starts: the streaming thread reads it without a lock. */
+void video_set_saver_overlay(Video *v, VideoSaverOverlay draw, void *user);
 
 /* Last GStreamer error, empty when none. */
 const char *video_error(Video *v);

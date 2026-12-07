@@ -28,6 +28,11 @@ fn main() {
     println!("cargo:rerun-if-changed=native/still.c");
     println!("cargo:rerun-if-changed=native/http.c");
     println!("cargo:rerun-if-changed=native/clock.c");
+    println!("cargo:rerun-if-changed=native/clock.h");
+    println!("cargo:rerun-if-changed=native/glass_v2.c");
+    println!("cargo:rerun-if-changed=native/glass_v2.h");
+    println!("cargo:rerun-if-changed=native/glass_clock.c");
+    println!("cargo:rerun-if-changed=native/glass_clock.h");
     println!("cargo:rerun-if-env-changed=PKG_CONFIG_PATH");
 
     let packages = [
@@ -61,7 +66,8 @@ fn main() {
 
     let mut build = cc::Build::new();
     build
-        .files(["native/video.c", "native/still.c", "native/http.c", "native/clock.c"])
+        .files(["native/video.c", "native/still.c", "native/http.c", "native/clock.c",
+                "native/glass_v2.c", "native/glass_clock.c"])
         .include("native")
         .warnings(false)
         // The D3D11 helpers are marked unstable in the GStreamer headers; the
