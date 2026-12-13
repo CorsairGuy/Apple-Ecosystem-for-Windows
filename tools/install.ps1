@@ -28,7 +28,7 @@ $built = Join-Path $release $exeName
 
 function Invoke-Build {
     $msys = 'C:\msys64\ucrt64'
-    $env:PATH = "$msys\bin;$env:PATH"
+    $env:PATH = "$msys\bin;$env:PATH;C:\msys64\usr\bin"
     $env:PKG_CONFIG_PATH = "$msys\lib\pkgconfig"
     $env:LIBCLANG_PATH = "$msys\bin"
     $env:CARGO_TARGET_DIR = $target
