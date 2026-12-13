@@ -12,10 +12,11 @@
  * values the compositor wrote, so the conversion is dropped; the rest of the
  * sampling path (clamp, mip level, the five-tap pre-blur) is unchanged.
  *
- * Shapes are the reference's three silhouettes: a rounded box, a capsule and a
- * circle. Up to GLASS_V2_MAX_SHAPES are drawn in one pass, in list order; the
- * last shape covering a pixel is the one that shades it, exactly like the
- * reference loop.
+ * Shapes are the reference's silhouettes: a rounded box, a capsule, a circle
+ * and the clock's glyphs, a signed distance field built from the text (the
+ * reference's own `digits.js` adds that fourth kind to the same shader). Up to
+ * GLASS_V2_MAX_SHAPES are drawn in one pass, in list order; the last shape
+ * covering a pixel is the one that shades it, exactly like the reference loop.
  *
  * Coordinates are CSS pixels with y down from the window's top-left corner.
  */
@@ -48,9 +49,14 @@ typedef struct GlassV2Material {
 } GlassV2Material;
 
 enum {
-  GLASS_V2_RECT = 0, /* rounded box (`rect`, `folder`) */
-  GLASS_V2_PILL = 1, /* capsule */
-  GLASS_V2_CIRCLE = 2
+  GLASS_V2_RECT = 0,  /* rounded box (`rect`, `folder`) */
+  GLASS_V2_PILL = 1,  /* capsule */
+  GLASS_V2_CIRCLE = 2,
+  /* Text, shaded as glass: the silhouette is the distance field set with
+   * glass_v2_set_glyph. The box is that field's rect; the reference scales the
+   * optics against the stroke, not the box, so the kind reads its short half as
+   * max(10, height * 0.11) rather than half the height. */
+  GLASS_V2_GLYPH = 4
 };
 
 /* One surface. A negative optional field means "take the material value"; an
@@ -104,6 +110,21 @@ void glass_v2_set_dpr(GlassV2 *glass, float dpr);
  * fall back to the material's light angle. */
 void glass_v2_set_probe(GlassV2 *glass, const unsigned char *bgra, int width,
                         int height);
+
+/* The distance field a GLASS_V2_GLYPH shape shades, and the roll it plays when
+ * the text changes.
+ *
+ * `field` holds the reference's two distances per texel, in device pixels, top
+ * row first: red is the current text, green the text it replaced. `x`, `y`,
+ * `w`, `h` are the field's box in CSS pixels, y down; the shape that uses the
+ * kind carries the same box. While `progress` is below 1 every cell in `cells`
+ * (`x0`, `x1`, `y0`, `y1` in CSS pixels, one per changed character) rolls
+ * inside its own band: the old text leaves upward and the new text rises from
+ * below, and nothing shows outside the band, the way a mechanical counter rolls
+ * behind its window. Outside those cells the field is the new text. */
+void glass_v2_set_glyph(GlassV2 *glass, ID3D11ShaderResourceView *field,
+                        float x, float y, float w, float h, float progress,
+                        const float cells[][4], int cell_count);
 
 /* Draws the shapes over whatever is already in `target`. `time` drives the
  * reference's 280 ms light-direction easing. Returns the shapes drawn. */

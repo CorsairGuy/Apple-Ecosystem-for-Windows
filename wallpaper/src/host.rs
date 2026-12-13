@@ -15,13 +15,47 @@ use std::time::{Duration, Instant};
 use wallpaper_core::control::ControlCommand;
 use wallpaper_core::engine::{Command, Engine, EngineConfig, Event, HostState, Layer, SAVER_EASE_MS};
 
+/// Registers the bundled faces the clock is set in: Clock Digits, the
+/// hand-drawn face the digits have always been drawn with, and Inter for the
+/// date. The digits are glass glyphs built from a distance field of that face,
+/// so it has to be the font GDI finds before the face is first laid out.
+fn load_clock_font() {
+    static FONTS: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+    FONTS.get_or_init(|| {
+        static DIGITS: &[u8] = include_bytes!("../assets/ClockDigits.ttf");
+        static DATE: &[u8] = include_bytes!("../assets/Inter.ttf");
+        let mut count = 0u32;
+        let digits = unsafe {
+            windows::Win32::Graphics::Gdi::AddFontMemResourceEx(
+                DIGITS.as_ptr().cast(),
+                DIGITS.len() as u32,
+                None,
+                &mut count,
+            )
+        };
+        let date = unsafe {
+            windows::Win32::Graphics::Gdi::AddFontMemResourceEx(
+                DATE.as_ptr().cast(),
+                DATE.len() as u32,
+                None,
+                &mut count,
+            )
+        };
+        (digits.0 as usize, date.0 as usize)
+    });
+}
+
 extern "C" {
     /// The clock face is an overlay of the video output: it is drawn into the
     /// saver's frame, on the decoder's device, over the picture it refracts.
     fn clock_create(video: isize) -> isize;
     fn clock_attach(clock: isize, video: isize);
     fn clock_show(clock: isize, show: i32);
+    /// Builds the face before the saver opens: its first frame compiles the
+    /// glass shaders, and that work must not land on the frame that opens it.
+    fn clock_warm(clock: isize, width: i32, height: i32);
     fn clock_set_probe(clock: isize, bgra: *const u8, width: i32, height: i32);
+    fn clock_draws(clock: isize) -> u64;
     fn clock_destroy(clock: isize);
 }
 use wallpaper_core::monitor::MonitorRect;
@@ -486,9 +520,13 @@ impl Surface {
         } else {
             None
         };
+        load_clock_font();
         let clock = unsafe {
             clock_create(video.as_ref().map_or(0, |video| video.raw() as isize))
         };
+        if clock != 0 {
+            unsafe { clock_warm(clock, rect.w, rect.h) };
+        }
         Surface {
             hwnd,
             saver,
@@ -792,6 +830,10 @@ struct Host {
 
 impl Host {
     fn new(config: &EngineConfig, monitors: Vec<MonitorRect>) -> Result<Host, String> {
+        // The clip cache lives on the drive: a clip downloaded once is read
+        // from there on the next start, without a network request.
+        crate::memory::configure(&config.cache_dir, config.cache_limit_mb);
+
         let module = unsafe { GetModuleHandleW(PCWSTR::null()) }
             .map_err(|error| format!("cannot read the module handle: {error}"))?;
         let instance = HINSTANCE(module.0);
@@ -1110,11 +1152,21 @@ impl Host {
         self.saver_pending = false;
         self.place_all();
         let after = desktop::foreground_note();
+        // Frames the face was drawn on: zero means the saver ran without a
+        // clock, which a log line is the only way to notice.
+        let clock_frames: u64 = self
+            .surfaces
+            .iter()
+            .map(|surface| unsafe { clock_draws(surface.clock) })
+            .sum();
         debug(
             log,
             &format!(
-                "SAVER hide cycle={} saver_ms={reached:.1} focus_before={} focus_after={}",
-                self.cycles, self.focus_before, after
+                "SAVER hide cycle={} saver_ms={reached:.1} focus_before={} focus_after={} clock_frames={}",
+                self.cycles,
+                self.focus_before,
+                after,
+                clock_frames
             ),
         );
     }
@@ -1420,7 +1472,7 @@ impl Host {
                     self.last_download_log = url.clone();
                     debug(
                         log,
-                        &format!("DOWNLOAD ok {url} route={}", crate::devices::last_route()),
+                        &format!("DOWNLOAD ok {url} route={}", crate::memory::route(&url)),
                     );
                 }
             }

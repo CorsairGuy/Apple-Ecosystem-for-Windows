@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use runtime::lifecycle::receiver as serve;
 
+use super::audio_out;
 use super::photo::PhotoSink;
 use super::player;
 use super::video as windows_video;
@@ -20,10 +21,39 @@ use super::video as windows_video;
 pub const MODEL: &str = "OLED55C4RLA.DRUQLJP";
 /// The TV profile as observed on the real panel, including PTP (bit 41).
 pub const DEXP_FEATURES: u64 = 0x8300527F_FEE7;
-/// PTP is cleared because this profile does not configure a PTP listener: the
-/// sender must fall back to NTP instead of waiting for a clock that will not
-/// answer. Buffered audio (bit 40) stays: the receiver implements type 103.
-pub const FEATURES: u64 = DEXP_FEATURES & !(1 << 41);
+/// PTP stays on: the receiver opens its own clock listener on 319/320 and
+/// follows the sender's timeline through it. The bit is cleared only when no
+/// interface address can be found — then no clock would answer.
+pub const FEATURES: u64 = DEXP_FEATURES;
+/// Bit 41: the receiver answers PTP and uses the sender's clock.
+pub const PTP_BIT: u64 = 1 << 41;
+
+/// Address of the interface that carries the local network. It is found by
+/// the route the system itself would take, not written into the code: the
+/// machine changes network, and a fixed address would go stale.
+fn ptp_bind_address() -> Option<std::net::IpAddr> {
+    if let Some(value) = std::env::var_os("APPLE_PTP_BIND") {
+        if let Ok(ip) = value.to_string_lossy().parse() {
+            return Some(ip);
+        }
+    }
+    for target in ["8.8.8.8:53", "1.1.1.1:53"] {
+        let Ok(socket) = std::net::UdpSocket::bind("0.0.0.0:0") else {
+            continue;
+        };
+        if socket.connect(target).is_err() {
+            continue;
+        }
+        let Ok(local) = socket.local_addr() else {
+            continue;
+        };
+        let ip = local.ip();
+        if !ip.is_loopback() && !ip.is_unspecified() {
+            return Some(ip);
+        }
+    }
+    None
+}
 pub const ACCESSORY_TYPE: u64 = 1;
 pub const STATUS_FLAGS: u32 = 4;
 pub const SOURCE_VERSION: &str = "550.10";
@@ -80,19 +110,63 @@ impl AirplayHandle {
 
         let mirror = windows_video::viewer_factory(viewer)?;
         let external = player::external_options(player, &config.audio_device);
+        // PTP: the address must be the real interface, or the sender's Announce
+        // and Follow_Up packets never reach the clock listener.
+        let ptp_bind = ptp_bind_address();
+        let features = match ptp_bind {
+            Some(ip) => {
+                tracing::info!(
+                    bind = %ip,
+                    features = %format!("0x{FEATURES:X}"),
+                    "PTP: включаем, адрес интерфейса для часов"
+                );
+                FEATURES
+            }
+            None => {
+                tracing::warn!(
+                    "PTP: адрес интерфейса не найден, бит 41 снят, отправитель остаётся на NTP"
+                );
+                FEATURES & !PTP_BIT
+            }
+        };
+        // The sender schedules every group member itself through the shared
+        // PTP timeline, so no artificial delay is added by default. The knob
+        // stays for one-time calibration with `APPLE_GROUP_LATENCY_MS`.
+        let group_latency_ms = std::env::var("APPLE_GROUP_LATENCY_MS")
+            .ok()
+            .and_then(|value| value.trim().parse::<i64>().ok())
+            .unwrap_or(0)
+            .clamp(-2_000, 2_000);
+        tracing::info!(
+            group_latency_ms,
+            "звук: сдвиг для группы (мультирум)"
+        );
+        // The sender's sound follows the Windows default endpoint. Say once,
+        // at start, which endpoint that is and what else exists: a monitor
+        // without speakers as the default is the usual reason for silence.
+        tracing::info!(
+            device = %config.audio_device,
+            outputs = ?audio_out::outputs(),
+            "звук: устройство вывода"
+        );
         let options = serve::Options {
             name: config.name.clone(),
             port: config.port,
-            ptp_bind: None,
+            ptp_bind,
             pin: Some(PIN.to_string()),
             state_dir: config.state_dir.clone(),
             mdns: true,
             model: MODEL.to_string(),
-            features: Some(device::Features(FEATURES)),
+            features: Some(device::Features(features)),
             status_flags: Some(STATUS_FLAGS),
             accessory_type: Some(ACCESSORY_TYPE),
+            // AirPlay audio goes to the system output through our own sink: it
+            // names the device in the log, counts the frames that reached the
+            // card and rebuilds the stream when Windows invalidates it.
             audio: audio_stream::Config {
                 device: config.audio_device.clone(),
+                sink: Some(audio_out::factory(&config.audio_device)),
+                group_latency_offset_ns: Some(group_latency_ms * 1_000_000),
                 ..audio_stream::Config::default()
             },
             require_pin: false,

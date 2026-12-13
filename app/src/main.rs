@@ -156,6 +156,9 @@ fn main() {
     if std::env::args().any(|argument| argument == "--airplay-self-test") {
         std::process::exit(self_test(&config));
     }
+    if std::env::args().any(|argument| argument == "--audio-probe") {
+        std::process::exit(audio_probe(&config));
+    }
 
     // One process per session: a second copy would add a second tray icon and
     // fight for the AirPlay port and the wallpaper layer.
@@ -296,6 +299,9 @@ fn init_logs() {
     let directory = config::app_dir().join("logs");
     let _ = std::fs::create_dir_all(&directory);
     let writer = tracing_appender::rolling::never(&directory, "airplay.log");
+    // Звук объясняет себя без отдельного запуска: конфиг декодера, первый
+    // кадр, сводка пакетов и декодера раз в секунду идут на уровне info.
+    // `APPLE_LOG` остаётся для более подробного разбора.
     let filter = std::env::var("APPLE_LOG").unwrap_or_else(|_| "info".to_string());
     let _ = tracing_subscriber::fmt()
         .with_writer(writer)
@@ -393,12 +399,35 @@ fn self_test(config: &Config) -> i32 {
 
 /// The release build has no console, so the self-test leaves its report beside
 /// the logs; a debug run also writes it to the terminal.
-fn report_self_test(text: &str) {
-    let directory = config::app_dir().join("logs");
-    let _ = std::fs::create_dir_all(&directory);
-    let _ = std::fs::write(directory.join("self-test.log"), format!("{text}\n"));
+/// Plays a short tone on the configured output and writes the report beside
+/// the logs, so sound can be checked without an iPhone.
+fn audio_probe(config: &Config) -> i32 {
+    let text = match apple_airplay::audio_out::probe(&config.airplay_audio) {
+        Ok(report) => report,
+        Err(error) => format!("AUDIO PROBE failed: {error}"),
+    };
+    tracing::info!("{text}");
+    report_file("audio-probe.log", &text);
     #[cfg(debug_assertions)]
     println!("{text}");
+    if text.starts_with("AUDIO PROBE ok") {
+        0
+    } else {
+        1
+    }
+}
+
+fn report_self_test(text: &str) {
+    report_file("self-test.log", text);
+    #[cfg(debug_assertions)]
+    println!("{text}");
+}
+
+/// Writes a one-shot report beside the logs; the release build has no console.
+fn report_file(name: &str, text: &str) {
+    let directory = config::app_dir().join("logs");
+    let _ = std::fs::create_dir_all(&directory);
+    let _ = std::fs::write(directory.join(name), format!("{text}\n"));
 }
 
 fn toggle_pause() {

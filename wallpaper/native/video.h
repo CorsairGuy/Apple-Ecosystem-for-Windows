@@ -114,6 +114,22 @@ typedef int (*VideoSaverOverlay)(void *user, ID3D11Texture2D *target, int width,
  * playback starts: the streaming thread reads it without a lock. */
 void video_set_saver_overlay(Video *v, VideoSaverOverlay draw, void *user);
 
+/* Called once, on the streaming thread, at the moment the output gets its
+ * Direct3D11 device -- before the first picture of it is presented. Whatever
+ * has to be built on that device (the clock face's shaders) belongs here, so
+ * that no presented frame waits for it. `width`/`height` are the surface size.
+ * The pointers are borrowed; the callback must not release them. */
+typedef void (*VideoSaverWarm)(void *user, ID3D11Device *device,
+                               ID3D11DeviceContext *context, int width,
+                               int height);
+void video_set_saver_warm(Video *v, VideoSaverWarm warm, void *user);
+
+/* The Direct3D11 device and immediate context the pictures are presented with,
+ * borrowed: the caller must not release them and must not keep them past a
+ * reopened pipeline. Returns 0 while the output has no device yet. */
+int video_d3d11_device(Video *v, ID3D11Device **device,
+                       ID3D11DeviceContext **context);
+
 /* Last GStreamer error, empty when none. */
 const char *video_error(Video *v);
 /* Restart the active file from 0 after EOS (live wallpaper loop). */

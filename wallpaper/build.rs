@@ -70,6 +70,10 @@ fn main() {
                 "native/glass_v2.c", "native/glass_clock.c"])
         .include("native")
         .warnings(false)
+        // The clock face is the V2 engine in the C layer (glass_clock.c): it
+        // draws on the presenting device, from the frame's own texture, and
+        // needs no CPU copy and no second engine. native/clock_engine.c, the
+        // band readback wrapper around the rust-glass crate, is not built.
         // The D3D11 helpers are marked unstable in the GStreamer headers; the
         // device and memory pools this file uses have been stable in practice
         // since 1.22. The define only silences the header's notice.

@@ -1,0 +1,20 @@
+[package]
+name = "pair"
+description = "HAP pairing в обе стороны: pair-setup, pair-verify, transient, PIN, хранилище ключей."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+crypto.workspace = true
+ed25519-dalek.workspace = true
+x25519-dalek.workspace = true
+sha2.workspace = true
+rand.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,15 @@
+[package]
+name = "fairplay"
+description = "FairPlay SAP (fp-setup) приёмника и отправителя, ключи потока зеркалирования."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror.workspace = true

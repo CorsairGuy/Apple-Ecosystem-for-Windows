@@ -200,6 +200,11 @@ struct Video {
    * whose glass has to refract the frame it is shown on. */
   VideoSaverOverlay overlay;
   void *overlay_user;
+  /* Built once, when the device first exists: `warmed` keeps it to one call per
+   * device. */
+  VideoSaverWarm saver_warm;
+  void *saver_warm_user;
+  int warmed;
   char present_error[256];
 
   char error[512];
@@ -311,6 +316,8 @@ static void ensure_com(void) {
 }
 
 static void release_presenter(Video *v) {
+  /* A new presenter is a new device: the face has to be built on it again. */
+  v->warmed = 0;
   if (v->desktop_chain) {
     v->desktop_chain->lpVtbl->Release(v->desktop_chain);
     v->desktop_chain = NULL;
@@ -509,10 +516,26 @@ static int present_into(Video *v, IDXGISwapChain1 *chain, ID3D11Resource *source
   v->context->lpVtbl->CopySubresourceRegion(v->context, (ID3D11Resource *)back,
                                             0, 0, 0, 0, source, subresource,
                                             NULL);
+  ULONGLONG overlay_started = GetTickCount64();
   if (overlay)
     overlay(overlay_user, back, v->width, v->height, monotonic_seconds());
   back->lpVtbl->Release(back);
+  if (g_getenv("APPLE_VIDEO_TRACE")) {
+    ULONGLONG spent = GetTickCount64() - overlay_started;
+    if (spent > 40)
+      fprintf(stderr, "overlay %s took %llu ms\n",
+              chain == v->saver_chain ? "saver" : "desktop",
+              (unsigned long long)spent);
+  }
+  ULONGLONG started = GetTickCount64();
   hr = chain->lpVtbl->Present(chain, wait ? 1 : 0, 0);
+  if (g_getenv("APPLE_VIDEO_TRACE")) {
+    ULONGLONG spent = GetTickCount64() - started;
+    if (spent > 40)
+      fprintf(stderr, "present %s wait=%d took %llu ms hr=0x%08lx\n",
+              chain == v->saver_chain ? "saver" : "desktop", wait,
+              (unsigned long long)spent, (unsigned long)hr);
+  }
   /* DXGI_STATUS_OCCLUDED is normal for a window that is not on screen. */
   return hr == S_OK || hr == DXGI_STATUS_OCCLUDED;
 }
@@ -521,6 +544,20 @@ void video_set_saver_overlay(Video *v, VideoSaverOverlay draw, void *user) {
   if (!v) return;
   v->overlay = draw;
   v->overlay_user = user;
+}
+
+void video_set_saver_warm(Video *v, VideoSaverWarm warm, void *user) {
+  if (!v) return;
+  v->saver_warm = warm;
+  v->saver_warm_user = user;
+}
+
+int video_d3d11_device(Video *v, ID3D11Device **device,
+                       ID3D11DeviceContext **context) {
+  if (!v || !v->device || !v->context) return 0;
+  if (device) *device = v->device;
+  if (context) *context = v->context;
+  return 1;
 }
 
 static void present_sample(Video *v, GstSample *sample) {
@@ -541,24 +578,42 @@ static void present_sample(Video *v, GstSample *sample) {
   if (!v->desktop_chain || width != v->width || height != v->height) {
     ensure_com();
     if (!create_presenter(v, d3d_memory->device, width, height, 1)) return;
+    /* The device exists from here on, and no picture of it has been presented
+     * yet: the one place where the face can be built without a frame paying
+     * for it. */
+    if (v->saver_warm && !v->warmed) {
+      v->warmed = 1;
+      v->saver_warm(v->saver_warm_user, v->device, v->context, width, height);
+    }
   }
   ID3D11Resource *texture =
       gst_d3d11_memory_get_resource_handle(d3d_memory);
   guint subresource = gst_d3d11_memory_get_subresource_index(d3d_memory);
   if (texture && v->context) {
+    /* Only the surface that is on screen waits for the vertical blank. The
+     * saver covers the whole monitor while it runs, so a present on the
+     * wallpaper chain comes back occluded and waits for nothing; the saver
+     * chain is the one the eye sees and the one that needs the sync. Waiting
+     * on both would present each picture twice as slowly. */
+    int saver_on = v->saver_enabled != 0;
     gst_d3d11_device_lock(v->gst_device);
     /* The wallpaper surface never carries an overlay: the clock face belongs
      * to the saver alone. */
-    present_into(v, v->desktop_chain, texture, subresource, 1, NULL, NULL);
+    /* The saver covers the monitor, so the wallpaper surface is not on screen
+     * and its picture cannot be seen. Presenting it anyway blocks: an occluded
+     * composition chain waits about a quarter of a second for the composer to
+     * take its buffer, which paces the whole clip at four frames a second
+     * while the saver runs. */
+    if (!saver_on)
+      present_into(v, v->desktop_chain, texture, subresource, 1, NULL, NULL);
     /* One more gate for the face: the saver surface has to be on screen. Its
      * chain is fed while the window is hidden, so without this a face left
      * registered would keep painting a picture nobody is looking at.
      * A composition swap chain is presented to DirectComposition, not to a
      * window, so it keeps the current frame while the saver window is hidden.
-     * The waiter is not used there: the desktop present already paced the
-     * frame against the refresh, and a second vblank wait would halve it. */
+     * The blank wait belongs to this chain whenever it is the visible one. */
     int saver_presented = present_into(
-        v, v->saver_chain, texture, subresource, 0,
+        v, v->saver_chain, texture, subresource, saver_on ? 1 : 0,
         v->saver_enabled ? v->overlay : NULL, v->overlay_user);
     gst_d3d11_device_unlock(v->gst_device);
     g_atomic_int_inc(&v->presented);
@@ -760,25 +815,51 @@ int video_presented(const Video *v) {
   return v ? g_atomic_int_get((gint *)&v->presented) : 0;
 }
 
-static void release_slot(Slot *slot) {
-  if (slot->probe_pad) {
-    if (slot->probe_id) gst_pad_remove_probe(slot->probe_pad, slot->probe_id);
-    gst_object_unref(slot->probe_pad);
-  }
-  /* Stop the slot before touching its links: a running queue whose src pad
-   * is unlinked posts "not-linked" into the live pipeline and kills the
-   * stream. Setting state first makes the teardown silent. */
-  if (slot->source) gst_element_set_state(slot->source, GST_STATE_NULL);
-  if (slot->queue) gst_element_set_state(slot->queue, GST_STATE_NULL);
-  if (slot->queue && slot->mixpad) {
-    GstPad *qsrc = gst_element_get_static_pad(slot->queue, "src");
+/* --------------------------------------------------------- clip teardown --
+ * Closing a clip used to run inside the caller's thread, and that thread was
+ * the window's: the NULL transition of uridecodebin waits for its streaming
+ * thread, and a source blocked in a network read never returns, so the window
+ * stopped answering. A clip that opened but presented no frame (the Apple CDN
+ * refusing the request, for one) left exactly that behind.
+ *
+ * The caller now only detaches the slot — it drops the probe, hides the pad and
+ * moves the elements out — and a background thread does the GStreamer work.
+ * No window ever waits for a teardown, however long it takes. The job holds its
+ * own references, so it never touches Video or Slot and can outlive them.
+ *
+ * One thread per teardown, not one shared queue: the NULL transition of a source
+ * stuck in a network read never returns, and a single close thread would then
+ * hold every later close behind it. A stuck close now costs one throwaway
+ * thread and nothing else. */
+typedef struct Reap {
+  GstElement *source;
+  GstElement *queue;
+  GstPad *mixpad;
+  GstElement *mix;
+} Reap;
+
+static GMutex reap_lock;
+static GCond reap_cond;
+static int reap_pending; /* teardowns still running */
+static int reap_abandoned; /* teardowns that could not start */
+
+static void reap_run(Reap *job) {
+  /* Stop the slot before touching its links: a running queue whose src pad is
+   * unlinked posts "not-linked" into the live pipeline and kills the stream.
+   * Setting state first makes the teardown silent. This is also the call that
+   * can wait for a stuck source, which is why it runs here and not on the
+   * window's thread. */
+  if (job->source) gst_element_set_state(job->source, GST_STATE_NULL);
+  if (job->queue) gst_element_set_state(job->queue, GST_STATE_NULL);
+  if (job->queue && job->mixpad) {
+    GstPad *qsrc = gst_element_get_static_pad(job->queue, "src");
     if (qsrc) {
-      gst_pad_unlink(qsrc, slot->mixpad);
+      gst_pad_unlink(qsrc, job->mixpad);
       gst_object_unref(qsrc);
     }
   }
-  if (slot->source && slot->queue) {
-    GstPad *qsink = gst_element_get_static_pad(slot->queue, "sink");
+  if (job->source && job->queue) {
+    GstPad *qsink = gst_element_get_static_pad(job->queue, "sink");
     if (qsink) {
       GstPad *peer = gst_pad_get_peer(qsink);
       if (peer) {
@@ -788,29 +869,109 @@ static void release_slot(Slot *slot) {
       gst_object_unref(qsink);
     }
   }
-  if (slot->mixpad) {
-    GstElement *mix = gst_pad_get_parent_element(slot->mixpad);
-    if (mix) {
-      gst_element_release_request_pad(mix, slot->mixpad);
-      gst_object_unref(mix);
-    }
+  if (job->mixpad) {
+    if (job->mix) gst_element_release_request_pad(job->mix, job->mixpad);
+    gst_object_unref(job->mixpad);
   }
-  if (slot->mixpad) gst_object_unref(slot->mixpad);
+  if (job->mix) gst_object_unref(job->mix);
   /* gst_bin_add sank the floating reference; gst_bin_remove drops it. An
    * extra unref here would be a double free. */
-  if (slot->source) {
-    GstObject *parent = GST_OBJECT_PARENT(slot->source);
-    if (parent)
-      gst_bin_remove(GST_BIN(parent), slot->source);
-    else
-      gst_object_unref(slot->source);
+  if (job->source) {
+    GstObject *parent = GST_OBJECT_PARENT(job->source);
+    if (parent) gst_bin_remove(GST_BIN(parent), job->source);
+    /* The reference taken when the job was queued: gst_bin_remove dropped the
+     * bin's, and this one keeps the element alive if the bin went first. */
+    gst_object_unref(job->source);
   }
-  if (slot->queue) {
-    GstObject *parent = GST_OBJECT_PARENT(slot->queue);
-    if (parent)
-      gst_bin_remove(GST_BIN(parent), slot->queue);
-    else
-      gst_object_unref(slot->queue);
+  if (job->queue) {
+    GstObject *parent = GST_OBJECT_PARENT(job->queue);
+    if (parent) gst_bin_remove(GST_BIN(parent), job->queue);
+    gst_object_unref(job->queue);
+  }
+  g_free(job);
+}
+
+/* Takes a job that never got a thread: our references go, the elements stay in
+ * the pipeline. */
+static void reap_drop(Reap *job) {
+  if (job->mixpad) gst_object_unref(job->mixpad);
+  if (job->mix) gst_object_unref(job->mix);
+  if (job->source) gst_object_unref(job->source);
+  if (job->queue) gst_object_unref(job->queue);
+  g_free(job);
+}
+
+static gpointer reap_main(gpointer data) {
+  Reap *job = (Reap *)data;
+  gint64 started = g_get_monotonic_time();
+  reap_run(job);
+  gint64 spent_ms = (g_get_monotonic_time() - started) / 1000;
+  g_mutex_lock(&reap_lock);
+  reap_pending--;
+  g_cond_broadcast(&reap_cond);
+  g_mutex_unlock(&reap_lock);
+  /* A close that takes seconds is the bug this thread exists for; say so
+   * instead of hiding it. */
+  if (spent_ms > 2000 && g_getenv("APPLE_VIDEO_TRACE"))
+    fprintf(stderr, "video: a clip took %lld ms to close\n", (long long)spent_ms);
+  return NULL;
+}
+
+/* Starts one teardown. The thread is never joined: a close that hangs must not
+ * hold anything, so it is left to finish or to stay stuck on its own. */
+static void reap_push(Reap *job) {
+  g_mutex_lock(&reap_lock);
+  reap_pending++;
+  g_mutex_unlock(&reap_lock);
+  if (!g_thread_try_new("clip close", reap_main, job, NULL)) {
+    /* No thread: leave the elements where they are instead of running their
+     * teardown on the window's thread. */
+    reap_drop(job);
+    g_mutex_lock(&reap_lock);
+    reap_pending--;
+    reap_abandoned++;
+    g_cond_broadcast(&reap_cond);
+    g_mutex_unlock(&reap_lock);
+    if (g_getenv("APPLE_VIDEO_TRACE"))
+      fprintf(stderr, "video: no thread for a clip close\n");
+  }
+}
+
+/* Waits up to `timeout_ms` for the running teardowns: shutdown needs the
+ * elements gone before the pipeline they belong to is released. A close that
+ * is still stuck after that is left alone; the process is going away. */
+static void reap_drain(int timeout_ms) {
+  gint64 deadline = g_get_monotonic_time() + (gint64)timeout_ms * 1000;
+  g_mutex_lock(&reap_lock);
+  while (reap_pending > 0) {
+    if (g_get_monotonic_time() >= deadline) break;
+    g_cond_wait_until(&reap_cond, &reap_lock, deadline);
+  }
+  g_mutex_unlock(&reap_lock);
+}
+
+/* Detaches a slot and hands its elements to the close thread. The caller keeps
+ * its own work to what cannot block: the probe stops reporting into this slot
+ * and the pad is hidden so the outgoing picture does not stay on screen. */
+static void release_slot(Slot *slot) {
+  if (slot->probe_pad) {
+    if (slot->probe_id) gst_pad_remove_probe(slot->probe_pad, slot->probe_id);
+    gst_object_unref(slot->probe_pad);
+    slot->probe_pad = NULL;
+    slot->probe_id = 0;
+  }
+  if (slot->mixpad) g_object_set(slot->mixpad, "alpha", 0.0, NULL);
+  Reap *job = NULL;
+  if (slot->source || slot->queue || slot->mixpad) {
+    job = g_new0(Reap, 1);
+    /* A reference of our own for the elements: a teardown that outlives the
+     * pipeline still has valid objects then. */
+    job->source =
+        slot->source ? GST_ELEMENT(gst_object_ref(slot->source)) : NULL;
+    job->queue = slot->queue ? GST_ELEMENT(gst_object_ref(slot->queue)) : NULL;
+    job->mixpad = slot->mixpad;
+    if (slot->owner && slot->owner->mix)
+      job->mix = GST_ELEMENT(gst_object_ref(slot->owner->mix));
   }
   slot->source = NULL;
   slot->queue = NULL;
@@ -881,8 +1042,9 @@ int video_open(Video *v, int slot, const char *path, int align,
   g_object_set(s->source, "uri", uri, "caps", video_caps, NULL);
   gst_caps_unref(video_caps);
 
-  s->mixpad = gst_element_request_pad_simple(v->mix, slot == 0 ? "sink_0"
-                                                                 : "sink_1");
+  /* Any free pad, not a named one: the previous clip's pad may still be held
+   * by the close thread for a moment, and a fixed name would then land on it. */
+  s->mixpad = gst_element_request_pad_simple(v->mix, "sink_%u");
   if (!s->mixpad) {
     if (error) snprintf(error, error_cap, "cannot request a mixer pad");
     release_slot(s);
@@ -957,6 +1119,9 @@ void video_free(Video *v) {
    * ends the streaming thread before the swap chains go away. */
   if (v->pipeline) gst_element_set_state(v->pipeline, GST_STATE_NULL);
   for (int i = 0; i < VIDEO_SLOTS; i++) release_slot(&v->slots[i]);
+  /* The teardowns run on their own thread; give them a moment to finish while
+   * the pipeline they belong to is still there, but never longer than that. */
+  reap_drain(3000);
   release_presenter(v);
   if (v->pipeline) {
     gst_object_unref(v->pipeline);

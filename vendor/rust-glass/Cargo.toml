@@ -1,0 +1,21 @@
+[workspace]
+resolver = "3"
+members = ["crates/rust-glass", "examples/showcase", "examples/clock"]
+
+[workspace.package]
+version = "0.4.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/MasterKPG/rust-glass"
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+debug = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 4

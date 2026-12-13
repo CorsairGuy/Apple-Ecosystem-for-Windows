@@ -1,0 +1,16 @@
+[package]
+name = "mdns"
+description = "Bonjour: объявление и поиск _airplay._tcp и _raop._tcp, TXT-записи."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+mdns-sd.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

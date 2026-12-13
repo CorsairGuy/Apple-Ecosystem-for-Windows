@@ -1,0 +1,29 @@
+[package]
+name = "glass-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Platform-independent Liquid Glass core (wgpu). Forked from al1h3n/liquid-rust."
+
+[dependencies]
+bytemuck.workspace = true
+glam.workspace = true
+slotmap.workspace = true
+wgpu.workspace = true
+glass-config = { path = "../glass-config" }
+fontdue = "0.9.5"
+fontsdf = "0.5.3"
+
+[dev-dependencies]
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
+pollster = "1.0"
+wgpu = "30.0.1"
+winit = "0.30.13"
+
+[lints.rust]
+missing_docs = "warn"
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

@@ -1,0 +1,43 @@
+[package]
+name = "sessions"
+description = "AirPlay session handling: RTSP, pairing and receiver transport."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+default = []
+mirroring = ["dep:mirror", "media/mirroring"]
+hls = ["media/hls"]
+
+[dependencies]
+anyhow.workspace = true
+audio_stream.workspace = true
+clock.workspace = true
+coordinator.workspace = true
+crypto.workspace = true
+device.workspace = true
+identity.workspace = true
+mdns.workspace = true
+media.workspace = true
+mirror = { workspace = true, optional = true }
+mrp.workspace = true
+hex.workspace = true
+pair.workspace = true
+remote.workspace = true
+rtsp.workspace = true
+tokio.workspace = true
+timesync.workspace = true
+tracing.workspace = true
+uuid = { version = "1", features = ["v4", "v5"] }
+
+[dev-dependencies]
+audio.workspace = true
+plist.workspace = true
+rtp.workspace = true
+
+[lints]
+workspace = true

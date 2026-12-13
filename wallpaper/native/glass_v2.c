@@ -64,11 +64,15 @@ typedef struct {
   float hairWidth;
   int shapeCount;
   int outputLinear;
-  float pad;                            /* keeps the arrays 16-byte aligned */
+  float debugLens;                      /* the pad slot: shift-field readback */
   float shapeA[GLASS_V2_MAX_SHAPES][4]; /* centre.xy, half.xy */
   float shapeB[GLASS_V2_MAX_SHAPES][4]; /* kind, radius, tint, tintLight */
   float shapeC[GLASS_V2_MAX_SHAPES][4]; /* frost, opacity, pressure, unused */
   float shapeD[GLASS_V2_MAX_SHAPES][4]; /* pressAxes.xy, lightDir.xy */
+  float glyphRect[4];          /* x, y from the bottom, width, height, pixels */
+  float glyphCells[4][4];      /* x0, x1 of a rolling character cell */
+  float glyphAnim[4];          /* progress, one field height, cell count */
+  float glyphOptics[4];        /* x: the body refraction multiplier */
 } V2Uniforms;
 
 struct GlassV2 {
@@ -78,6 +82,12 @@ struct GlassV2 {
   ID3D11PixelShader *pixel;
   ID3D11Buffer *constants;
   ID3D11SamplerState *sampler;
+  ID3D11SamplerState *glyph_sampler;
+  ID3D11ShaderResourceView *glyph_view;
+  float glyph_rect[4]; /* CSS pixels, y down */
+  float glyph_cells[4][4]; /* x0, x1, y0, y1 in CSS pixels */
+  float glyph_progress;
+  int glyph_cell_count;
   ID3D11BlendState *blend;
   ID3D11Texture2D *scene;
   ID3D11ShaderResourceView *scene_view;
@@ -106,6 +116,10 @@ struct GlassV2 {
   ID3D11Query *time_begin;
   ID3D11Query *time_end;
   int time_pending;
+  int lens_debug;
+  /* The glyph body's refraction multiplier, from GLASS_V2_GLYPH_REFRACTION.
+   * A tuning switch: 1 is the shipped strength, 0 turns the body lens off. */
+  float glyph_refraction;
   int ready;
   char error[256];
 };
@@ -133,14 +147,21 @@ static const char *kShaderSource =
     "  float uHairWidth;\n"
     "  int uShapeCount;\n"
     "  int uOutputLinear;\n"
-    "  float uPad; /* keeps the arrays on the same 16-byte boundary as the C struct */\n"
+    "  float uDebugLens; /* the pad slot: a test draws the shift field here */\n"
     "  float4 uShapeA[16];\n"
     "  float4 uShapeB[16];\n"
     "  float4 uShapeC[16];\n"
     "  float4 uShapeD[16];\n"
+    "  float4 uGlyphRect;\n"
+    "  float4 uGlyphCells[4];\n"
+    "  float4 uGlyphAnim; /* progress, one field height, cell count */\n"
+    "  float4 uGlyphOptics; /* x: the body refraction multiplier */\n"
     "};\n"
     "Texture2D SceneTex : register(t0);\n"
     "SamplerState SceneSampler : register(s0);\n"
+    "/* The clock's glyphs: red is the text, green the text it replaced. */\n"
+    "Texture2D GlyphTex : register(t1);\n"
+    "SamplerState GlyphSampler : register(s1);\n"
     "\n"
     "struct VsOut { float4 pos : SV_Position; float2 pixel : TEXCOORD0; };\n"
     "\n"
@@ -159,6 +180,9 @@ static const char *kShaderSource =
     "static const float FROST_PREBLUR_SCALE = 0.05;\n"
     "static const float PRESS_SQUASH = 0.85;\n"
     "static const float CAPTURE_REACH_SCALE = 1.24;\n"
+    "/* The glyph body's lens: how far the backdrop is pulled into a stroke at\n"
+    " * the full thickness, as a fraction of the material's refraction. */\n"
+    "static const float GLYPH_BODY_SCALE = 0.28;\n"
     "\n"
     "float3 linearToSrgb(float3 c)\n"
     "{\n"
@@ -198,12 +222,43 @@ static const char *kShaderSource =
     "  return lerp(d2, d1, h) - k * h * (1.0 - h);\n"
     "}\n"
     "\n"
+    "float2 glyphSample(float2 uv)\n"
+    "{\n"
+    "  if (any(uv < 0.0) || any(uv > 1.0)) return float2(4096.0, 4096.0);\n"
+    "  return GlyphTex.SampleLevel(GlyphSampler, uv, 0.0).rg;\n"
+    "}\n"
+    "\n"
+    "/* The reference's glyph field, with the roll between two texts: inside a\n"
+    " * changed character's cell the old text has moved up and the new text has\n"
+    " * come up from below by `progress` of one field height. */\n"
+    "float glyphField(float2 pixel)\n"
+    "{\n"
+    "  float2 uv = (pixel - uGlyphRect.xy) / uGlyphRect.zw;\n"
+    "  float2 sampled = glyphSample(uv);\n"
+    "  float progress = clamp(uGlyphAnim.x, 0.0, 1.0);\n"
+    "  int cells = (int)uGlyphAnim.z;\n"
+    "  if (cells > 0 && progress < 1.0) {\n"
+    "    for (int i = 0; i < 4; i++) {\n"
+    "      if (i >= cells) break;\n"
+    "      if (pixel.x < uGlyphCells[i].x || pixel.x > uGlyphCells[i].y) continue;\n"
+    "      if (pixel.y < uGlyphCells[i].z || pixel.y > uGlyphCells[i].w) return 4096.0;\n"
+    "      float slide = uGlyphAnim.y;\n"
+    "      // A field sampled at p - d shows its content d higher on screen.\n"
+    "      float2 oldUv = (pixel - float2(0.0, progress * slide) - uGlyphRect.xy) / uGlyphRect.zw;\n"
+    "      float2 newUv = (pixel + float2(0.0, (1.0 - progress) * slide) - uGlyphRect.xy) / uGlyphRect.zw;\n"
+    "      return min(glyphSample(oldUv).g, glyphSample(newUv).r);\n"
+    "    }\n"
+    "  }\n"
+    "  return sampled.r;\n"
+    "}\n"
+    "\n"
     "float shapeSdf(int index, float2 pixel)\n"
     "{\n"
     "  float2 p = pixel - uShapeA[index].xy;\n"
     "  float2 halfSize = uShapeA[index].zw;\n"
     "  int kind = (int)uShapeB[index].x;\n"
     "  float radius = min(uShapeB[index].y, min(halfSize.x, halfSize.y));\n"
+    "  if (kind == 4) return glyphField(pixel);\n"
     "  if (kind == 0) return sdRoundBox(p, halfSize, radius);\n"
     "  if (kind == 1) return sdRoundBox(p, halfSize, min(halfSize.x, halfSize.y));\n"
     "  return length(p) - min(halfSize.x, halfSize.y);\n"
@@ -217,6 +272,7 @@ static const char *kShaderSource =
     "  int kind = (int)uShapeB[index].x;\n"
     "  float minHalf = min(halfSize.x, halfSize.y);\n"
     "  float k = clamp(minHalf * 0.08, 1.5, 12.0);\n"
+    "  if (kind == 4) return glyphField(pixel);\n"
     "  if (kind == 0) return sdRoundBoxSoft(p, halfSize, min(uShapeB[index].y, minHalf), k);\n"
     "  if (kind == 1) return sdRoundBoxSoft(p, halfSize, minHalf, k);\n"
     "  return length(p) - minHalf;\n"
@@ -228,6 +284,8 @@ static const char *kShaderSource =
     "  float2 halfSize = max(uShapeA[index].zw, float2(1.0, 1.0));\n"
     "  int kind = (int)uShapeB[index].x;\n"
     "\n"
+    "  // A glyph has no axis-aligned body: the distance field is its normal.\n"
+    "  if (kind == 4) return normalize(sdfNormal + float2(0.0001, 0.0001));\n"
     "  if (kind == 0) {\n"
     "    // The sixth-order superellipse is the optical field, while roundness only\n"
     "    // controls the silhouette. This separation is part of the V2 model.\n"
@@ -346,7 +404,15 @@ static const char *kShaderSource =
     "  float dy = shapeField(chosen, pixel + float2(0.0, e)) - shapeField(chosen, pixel - float2(0.0, e));\n"
     "  float2 normal = normalize(float2(dx, dy) + float2(0.0001, 0.0001));\n"
     "  float depth = clamp(-chosenD / max(12.0, minHalf * 0.62), 0.0, 1.0);\n"
-    "  float refractionSupport = max(14.0, minHalf * 0.50);\n"
+    "  /* A glyph is a bevel, not a lens. The glass of a letter sits only on its\n"
+    "   * rim: the shift is at its full value on the edge, holds it through the\n"
+    "   * outer part of a narrow rim, and is zero over the rest of the stroke. It\n"
+    "   * never grows from the middle of a digit, because the stroke has no lens\n"
+    "   * pull and the rim is measured from the edge, not from the box centre.\n"
+    "   * Cards keep the box lens: a 14 px floor and their own reach. */\n"
+    "  bool glyph = (int)uShapeB[chosen].x == 4;\n"
+    "  float rimWidth = clamp(minHalf * 0.11, 3.0, 12.0);\n"
+    "  float refractionSupport = glyph ? rimWidth : max(14.0, minHalf * 0.50);\n"
     "  float edgeCurve = pow(1.0 - smoothstep(0.0, refractionSupport, -chosenD), 2.2);\n"
     "  float2 local = (pixel - center) / max(halfSize, float2(1.0, 1.0));\n"
     "\n"
@@ -357,14 +423,33 @@ static const char *kShaderSource =
     "  float causticShade = causticT * causticT * (3.0 - 2.0 * causticT);\n"
     "  float captureProfile = pow(1.0 - captureX, 1.64);\n"
     "  float refractionX = clamp(edgeDepth / refractionSupport, 0.0, 1.0);\n"
-    "  float refractionProfile = pow(1.0 - refractionX, 2.2);\n"
+    "  float refractionProfile = glyph\n"
+    "      ? 1.0 - smoothstep(0.35, 1.0, refractionX)\n"
+    "      : pow(1.0 - refractionX, 2.2);\n"
     "  float opticalNormalMix = smoothstep(0.12, 0.55, captureX);\n"
     "  float2 bendNormal = normalize(lerp(normal, opticalNormal(chosen, pixel, normal), opticalNormalMix));\n"
     "  float2 inward = -bendNormal;\n"
-    "  float captureDistance = uEdgeReach * minHalf * 2.0 * CAPTURE_REACH_SCALE * captureProfile;\n"
-    "  float shallowRefraction = uRefraction * refractionProfile * 0.32;\n"
+    "  float captureDistance = glyph\n"
+    "      ? 0.0\n"
+    "      : uEdgeReach * minHalf * 2.0 * CAPTURE_REACH_SCALE * captureProfile;\n"
+    "  float shallowRefraction = uRefraction * refractionProfile * (glyph ? 0.048 : 0.32);\n"
     "  float2 lensShift = inward * (shallowRefraction + captureDistance);\n"
-    "  lensShift += -local * (uRefraction * 0.035) * smoothstep(0.16, 0.92, depth);\n"
+    "  if (glyph) {\n"
+    "    /* A stroke is a slab with its own thickness map: zero at its walls and\n"
+    "     * deepest on its ridge. Bending is strongest halfway up that map and\n"
+    "     * fades to nothing at both its ends, so the walls stay put and the ridge\n"
+    "     * keeps its own focus: the backdrop under a digit reads enlarged, as\n"
+    "     * through a lens, and no seam can fold along the middle of a stroke. */\n"
+    "    float halfStroke = max(minHalf * 0.48, 4.0);\n"
+    "    float bodyRise = max(halfStroke * 0.45, 2.0);\n"
+    "    float bodyProfile = smoothstep(0.0, bodyRise, edgeDepth) *\n"
+    "                        (1.0 - smoothstep(halfStroke * 0.72, halfStroke,\n"
+    "                                          edgeDepth));\n"
+    "    lensShift += inward * (uRefraction * GLYPH_BODY_SCALE * uGlyphOptics.x\n"
+    "                           * bodyProfile);\n"
+    "  } else {\n"
+    "    lensShift += -local * (uRefraction * 0.035) * smoothstep(0.16, 0.92, depth);\n"
+    "  }\n"
     "  float pressure = clamp(uShapeC[chosen].z, 0.0, 1.0);\n"
     "  float pressDepth = clamp(edgeDepth / max(minHalf, 1.0), 0.0, 1.0);\n"
     "  lensShift *= 1.0 - pressure * 0.35;\n"
@@ -386,6 +471,14 @@ static const char *kShaderSource =
     "\n"
     "  if (!covered) {\n"
     "    return float4(0.0, 0.0, 0.0, 0.0);\n"
+    "  }\n"
+    "  /* The test's shift field: red the shift in px over 48, green the refraction\n"
+    "   * profile, blue the depth from the edge in px over 16. Never set in the\n"
+    "   * product; GLASS_V2_LENS_DEBUG is a measurement switch. */\n"
+    "  if (uDebugLens > 0.5) {\n"
+    "    return float4(clamp(length(lensShift) / 48.0, 0.0, 1.0),\n"
+    "                  clamp(refractionProfile, 0.0, 1.0),\n"
+    "                  clamp(edgeDepth / 16.0, 0.0, 1.0), 1.0);\n"
     "  }\n"
     "\n"
     "  float3 sr = preBlurredBackdrop(uvR, preBlur, lodR);\n"
@@ -615,6 +708,8 @@ void glass_v2_destroy(GlassV2 *glass) {
   if (glass->probe_query) glass->probe_query->lpVtbl->Release(glass->probe_query);
   if (glass->constants) glass->constants->lpVtbl->Release(glass->constants);
   if (glass->sampler) glass->sampler->lpVtbl->Release(glass->sampler);
+  if (glass->glyph_sampler)
+    glass->glyph_sampler->lpVtbl->Release(glass->glyph_sampler);
   if (glass->blend) glass->blend->lpVtbl->Release(glass->blend);
   if (glass->vertex) glass->vertex->lpVtbl->Release(glass->vertex);
   if (glass->pixel) glass->pixel->lpVtbl->Release(glass->pixel);
@@ -700,6 +795,19 @@ GlassV2 *glass_v2_create(ID3D11Device *device, ID3D11DeviceContext *context) {
   glass->device = device;
   glass->context = context;
   glass->dpr = 1.0f;
+  /* A measurement switch for the tests: the shader then returns the shift
+   * field instead of the composed picture. */
+  glass->lens_debug = getenv("GLASS_V2_LENS_DEBUG") != NULL;
+  glass->glyph_refraction = 1.0f;
+  {
+    const char *text = getenv("GLASS_V2_GLYPH_REFRACTION");
+    if (text && *text) {
+      char *end = NULL;
+      float value = (float)strtod(text, &end);
+      if (end && end != text && value >= 0.0f && value <= 8.0f)
+        glass->glyph_refraction = value;
+    }
+  }
 
   HMODULE compiler = LoadLibraryW(L"d3dcompiler_47.dll");
   if (!compiler) {
@@ -748,6 +856,18 @@ GlassV2 *glass_v2_create(ID3D11Device *device, ID3D11DeviceContext *context) {
   if (FAILED(device->lpVtbl->CreateSamplerState(device, &sampler,
                                                 &glass->sampler))) {
     snprintf(glass->error, sizeof glass->error, "the sampler was refused");
+    return glass;
+  }
+
+  /* The glyph field is float data. The body lens reads its gradient, and a
+   * point sample quantises that gradient to whole pixels, which makes the
+   * shift jitter from pixel to pixel, so the field is filtered instead: the
+   * same field then gives a smooth normal and a smooth shift. */
+  sampler.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+  if (FAILED(device->lpVtbl->CreateSamplerState(device, &sampler,
+                                                &glass->glyph_sampler))) {
+    snprintf(glass->error, sizeof glass->error,
+             "the glyph sampler was refused");
     return glass;
   }
 
@@ -895,6 +1015,24 @@ void glass_v2_set_probe(GlassV2 *glass, const unsigned char *bgra, int width,
     return;
   }
   fill_probe(glass, bgra, width * 4, width, height);
+}
+
+void glass_v2_set_glyph(GlassV2 *glass, ID3D11ShaderResourceView *field,
+                        float x, float y, float w, float h, float progress,
+                        const float cells[][4], int cell_count) {
+  if (!glass) return;
+  glass->glyph_view = field;
+  glass->glyph_rect[0] = x;
+  glass->glyph_rect[1] = y;
+  glass->glyph_rect[2] = w;
+  glass->glyph_rect[3] = h;
+  glass->glyph_progress = progress < 0.0f ? 0.0f : (progress > 1.0f ? 1.0f : progress);
+  if (cell_count < 0) cell_count = 0;
+  if (cell_count > 4) cell_count = 4;
+  glass->glyph_cell_count = field && cells ? cell_count : 0;
+  for (int i = 0; i < glass->glyph_cell_count; i++) {
+    for (int j = 0; j < 4; j++) glass->glyph_cells[i][j] = cells[i][j];
+  }
 }
 
 /* The reference reads its 64x64 probe canvas back from the GPU and refreshes
@@ -1066,6 +1204,8 @@ typedef struct {
   ID3D11Buffer *vs_constants;
   ID3D11SamplerState *sampler;
   ID3D11ShaderResourceView *srv0;
+  ID3D11SamplerState *sampler1;
+  ID3D11ShaderResourceView *srv1;
   ID3D11BlendState *blend;
   float blend_factor[4];
   UINT blend_mask;
@@ -1085,6 +1225,8 @@ static void save_state(GlassV2 *glass, SavedState *state) {
   c->lpVtbl->VSGetConstantBuffers(c, 0, 1, &state->vs_constants);
   c->lpVtbl->PSGetSamplers(c, 0, 1, &state->sampler);
   c->lpVtbl->PSGetShaderResources(c, 0, 1, &state->srv0);
+  c->lpVtbl->PSGetSamplers(c, 1, 1, &state->sampler1);
+  c->lpVtbl->PSGetShaderResources(c, 1, 1, &state->srv1);
   c->lpVtbl->OMGetBlendState(c, &state->blend, state->blend_factor,
                              &state->blend_mask);
   state->viewports = 1;
@@ -1104,6 +1246,8 @@ static void restore_state(GlassV2 *glass, SavedState *state) {
   c->lpVtbl->VSSetConstantBuffers(c, 0, 1, &state->vs_constants);
   c->lpVtbl->PSSetSamplers(c, 0, 1, &state->sampler);
   c->lpVtbl->PSSetShaderResources(c, 0, 1, &state->srv0);
+  c->lpVtbl->PSSetSamplers(c, 1, 1, &state->sampler1);
+  c->lpVtbl->PSSetShaderResources(c, 1, 1, &state->srv1);
   c->lpVtbl->OMSetBlendState(c, state->blend, state->blend_factor,
                              state->blend_mask);
   if (state->viewports > 0) c->lpVtbl->RSSetViewports(c, 1, &state->viewport);
@@ -1117,6 +1261,8 @@ static void restore_state(GlassV2 *glass, SavedState *state) {
   if (state->vs_constants) state->vs_constants->lpVtbl->Release(state->vs_constants);
   if (state->sampler) state->sampler->lpVtbl->Release(state->sampler);
   if (state->srv0) state->srv0->lpVtbl->Release(state->srv0);
+  if (state->sampler1) state->sampler1->lpVtbl->Release(state->sampler1);
+  if (state->srv1) state->srv1->lpVtbl->Release(state->srv1);
   if (state->blend) state->blend->lpVtbl->Release(state->blend);
 }
 
@@ -1183,6 +1329,8 @@ int glass_v2_draw(GlassV2 *glass, ID3D11Texture2D *target, int width,
   uniforms.hairWidth = material->hairWidth;
   uniforms.shapeCount = count;
   uniforms.outputLinear = 0;
+  uniforms.debugLens = glass->lens_debug ? 1.0f : 0.0f;
+  uniforms.glyphOptics[0] = glass->glyph_refraction;
 
   /* The light easing: the reference blends towards the sampled direction with
    * 1 - exp(-elapsed / 280 ms). */
@@ -1209,7 +1357,10 @@ int glass_v2_draw(GlassV2 *glass, ID3D11Texture2D *target, int width,
     uniforms.shapeA[i][1] =
         (float)height - (shape->y + shape->h * 0.5f) * glass->dpr;
     uniforms.shapeA[i][2] = shape->w * 0.5f * glass->dpr;
-    uniforms.shapeA[i][3] = shape->h * 0.5f * glass->dpr;
+    /* The reference's glyph optics scale against the stroke, not the box. */
+    uniforms.shapeA[i][3] = shape->kind == GLASS_V2_GLYPH
+                                ? fmaxf(10.0f, shape->h * 0.11f) * glass->dpr
+                                : shape->h * 0.5f * glass->dpr;
     uniforms.shapeB[i][0] = (float)shape->kind;
     uniforms.shapeB[i][1] = radius * glass->dpr;
     uniforms.shapeB[i][2] = shape->tint >= 0.0f ? shape->tint : material->tint;
@@ -1247,6 +1398,27 @@ int glass_v2_draw(GlassV2 *glass, ID3D11Texture2D *target, int width,
     uniforms.shapeD[i][3] = glass->light[i][1];
   }
 
+  if (glass->glyph_view) {
+    uniforms.glyphRect[0] = glass->glyph_rect[0] * glass->dpr;
+    uniforms.glyphRect[1] = (float)height - (glass->glyph_rect[1] +
+                                             glass->glyph_rect[3]) *
+                                                glass->dpr;
+    uniforms.glyphRect[2] = glass->glyph_rect[2] * glass->dpr;
+    uniforms.glyphRect[3] = glass->glyph_rect[3] * glass->dpr;
+    uniforms.glyphAnim[0] = glass->glyph_progress;
+    uniforms.glyphAnim[1] = glass->glyph_rect[3] * glass->dpr;
+    uniforms.glyphAnim[2] = (float)glass->glyph_cell_count;
+    for (int i = 0; i < 4; i++) {
+      uniforms.glyphCells[i][0] = glass->glyph_cells[i][0] * glass->dpr;
+      uniforms.glyphCells[i][1] = glass->glyph_cells[i][1] * glass->dpr;
+      /* y is measured from the bottom in fragment space. */
+      uniforms.glyphCells[i][2] =
+          (float)height - glass->glyph_cells[i][3] * glass->dpr;
+      uniforms.glyphCells[i][3] =
+          (float)height - glass->glyph_cells[i][2] * glass->dpr;
+    }
+  }
+
   D3D11_VIEWPORT viewport = {0.0f, 0.0f, (float)width, (float)height, 0.0f,
                              1.0f};
   ID3D11RenderTargetView *rtv = NULL;
@@ -1274,6 +1446,10 @@ int glass_v2_draw(GlassV2 *glass, ID3D11Texture2D *target, int width,
   c->lpVtbl->UpdateSubresource(c, (ID3D11Resource *)glass->constants, 0, NULL,
                                &uniforms, 0, 0);
   c->lpVtbl->PSSetShaderResources(c, 0, 1, &glass->scene_view);
+  if (glass->glyph_view && glass->glyph_sampler) {
+    c->lpVtbl->PSSetShaderResources(c, 1, 1, &glass->glyph_view);
+    c->lpVtbl->PSSetSamplers(c, 1, 1, &glass->glyph_sampler);
+  }
   float factor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
   c->lpVtbl->OMSetBlendState(c, glass->blend, factor, 0xFFFFFFFF);
   c->lpVtbl->Draw(c, 4, 0);

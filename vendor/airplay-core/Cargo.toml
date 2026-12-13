@@ -1,0 +1,91 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "services/*", "runtime"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/CorsairGuy/AirPlay"
+
+# Имена пакетов и импортов совпадают: `use rtsp::...`.
+[workspace.dependencies]
+base = { path = "crates/base" }
+rtsp = { path = "crates/rtsp" }
+pair = { path = "crates/pair" }
+crypto = { path = "crates/crypto" }
+fairplay = { path = "crates/fairplay" }
+mdns = { path = "crates/mdns" }
+device = { path = "crates/device" }
+clock = { path = "crates/clock" }
+rtp = { path = "crates/rtp" }
+media = { path = "services/media" }
+coordinator = { path = "services/coordinator" }
+discovery = { path = "services/discovery" }
+identity = { path = "services/identity" }
+sessions = { path = "services/sessions" }
+audio_stream = { path = "crates/audio_stream" }
+mirror = { path = "crates/mirror" }
+hls = { path = "crates/hls" }
+mrp = { path = "crates/mrp" }
+companion = { path = "crates/companion" }
+codec = { path = "crates/codec" }
+audio = { path = "crates/audio" }
+video = { path = "crates/video" }
+capture = { path = "crates/capture" }
+ipc = { path = "crates/ipc" }
+timesync = { path = "services/timesync" }
+remote = { path = "services/remote" }
+runtime = { path = "runtime" }
+
+anyhow = "1"
+bytes = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "time", "signal", "sync"] }
+plist = "1.7"
+mdns-sd = "0.21"
+rand = "0.8"
+sha2 = "0.10"
+hkdf = "0.12"
+chacha20poly1305 = "0.10"
+aes = "0.8"
+ctr = "0.9"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+num-bigint = "0.4"
+hex = "0.4"
+symphonia = { version = "0.6", default-features = false, features = ["aac", "alac"] }
+libloading = "0.8"
+cpal = "0.18"
+subtle = "2"
+socket2 = "0.6"
+if-addrs = "0.15"
+ffmpeg-next = { version = "9", default-features = false, features = ["codec", "format"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# Для Станции и других устройств с маленькой флеш-памятью.
+[profile.release-small]
+inherits = "release"
+opt-level = "s"
+
+# clang 21 + bindgen 0.73 generate an invalid repr for __tile1024i_str on
+# Windows (packed(64) together with align(64)). The vendored build script
+# blocklists those AMX intrinsics; see vendor/ffmpeg-sys-next/build.rs.
+[patch.crates-io]
+ffmpeg-sys-next = { path = "vendor/ffmpeg-sys-next" }

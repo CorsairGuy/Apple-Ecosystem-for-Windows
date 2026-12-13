@@ -17,6 +17,14 @@ path = "src/bin/saver.rs"
 [dependencies]
 wallpaper-core.workspace = true
 windows.workspace = true
+# The clock face: the glass engine, as a library. See src/clock_engine.rs.
+rust-glass = { path = "../vendor/rust-glass/crates/rust-glass" }
+# HTTPS for Apple hosts: rustls checks the chain against the public roots and
+# the bundled Apple Root CA. See src/net.rs.
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 [build-dependencies]
 cc = "1"

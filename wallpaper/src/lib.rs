@@ -4,10 +4,12 @@
 //! saver hand-off. It never decides what to show: [`wallpaper_core`] does,
 //! and the host executes its commands.
 
+pub mod clock_engine;
 pub mod desktop;
 pub mod devices;
 pub mod host;
 pub mod memory;
+pub mod net;
 pub mod transport;
 
 pub use host::{HostHandle, HostOptions};

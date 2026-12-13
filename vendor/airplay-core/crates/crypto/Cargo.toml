@@ -1,0 +1,27 @@
+[package]
+name = "crypto"
+description = "Шифрованный канал ChaCha20-Poly1305, HKDF, SRP-6a 3072, AES для AirPlay 1."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+sha2.workspace = true
+hkdf.workspace = true
+chacha20poly1305.workspace = true
+aes.workspace = true
+ctr.workspace = true
+num-bigint.workspace = true
+rand.workspace = true
+thiserror.workspace = true
+rsa = "0.9"
+sha1 = "0.10"
+
+[dev-dependencies]
+hex.workspace = true
+
+[lints]
+workspace = true

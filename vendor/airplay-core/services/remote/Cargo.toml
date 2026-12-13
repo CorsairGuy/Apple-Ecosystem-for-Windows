@@ -1,0 +1,32 @@
+[package]
+name = "remote"
+description = "Служба MediaRemote (аналог mediaremoted): карточка «Сейчас играет», пульт и громкость."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+coordinator.workspace = true
+crypto.workspace = true
+device.workspace = true
+discovery.workspace = true
+identity.workspace = true
+media.workspace = true
+mrp.workspace = true
+plist.workspace = true
+rand.workspace = true
+rtsp.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid = { version = "1", features = ["v4", "v5"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

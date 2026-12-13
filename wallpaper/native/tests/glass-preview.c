@@ -47,6 +47,22 @@ void video_set_saver_overlay(void *video, void *draw, void *user) {
   (void)user;
 }
 
+/* Likewise for the device the face would be warmed on: the preview builds the
+ * face lazily from the first frame it draws instead. */
+void video_set_saver_warm(void *video, void *warm, void *user);
+void video_set_saver_warm(void *video, void *warm, void *user) {
+  (void)video;
+  (void)warm;
+  (void)user;
+}
+int video_d3d11_device(void *video, void **device, void **context);
+int video_d3d11_device(void *video, void **device, void **context) {
+  (void)video;
+  (void)device;
+  (void)context;
+  return 0;
+}
+
 #define PREVIEW_WIDTH 960
 #define PREVIEW_HEIGHT 540
 
@@ -605,7 +621,18 @@ int main(int argc, char **argv) {
   Preview preview;
   memset(&preview, 0, sizeof preview);
   preview.text = 1;
-  glass_v2_material_default(&preview.material);
+  /* The face is set in Nunito (digits) and Inter (date); the product registers
+   * the embedded copies, this tool takes the ones in the tree when it runs from
+   * the checkout. */
+  if (!AddFontResourceExW(L"wallpaper/assets/Nunito.ttf", FR_PRIVATE, 0)) {
+    AddFontResourceExW(L"assets/Nunito.ttf", FR_PRIVATE, 0);
+    AddFontResourceExW(L"../wallpaper/assets/Nunito.ttf", FR_PRIVATE, 0);
+  }
+  if (!AddFontResourceExW(L"wallpaper/assets/Inter.ttf", FR_PRIVATE, 0)) {
+    AddFontResourceExW(L"assets/Inter.ttf", FR_PRIVATE, 0);
+    AddFontResourceExW(L"../wallpaper/assets/Inter.ttf", FR_PRIVATE, 0);
+  }
+  glass_clock_material(&preview.material);
   load_material_file(&preview, "glass-v2.cfg");
   snprintf(preview.out_path, sizeof preview.out_path, "glass-v2.png");
 

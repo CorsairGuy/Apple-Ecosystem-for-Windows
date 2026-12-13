@@ -6,6 +6,8 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use crate::devices;
@@ -22,12 +24,91 @@ struct Clip {
     finished: Mutex<(bool, Option<String>)>,
     ready: Condvar,
     last_progress: Mutex<std::time::Instant>,
+    /// 1 when the body came from the drive rather than from the CDN.
+    from_disk: AtomicBool,
 }
 
 /// A transfer that has produced nothing for this long is given up on. A CDN
 /// reached through a proxy that accepts the tunnel and then says nothing would
 /// otherwise leave the wallpaper waiting forever.
 const TRANSFER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// The clip cache on the drive: a clip is downloaded once, and every later
+/// start reads it from here instead of asking the CDN again.
+struct Cache {
+    /// Its own folder, so the size cleanup never touches another cache.
+    dir: PathBuf,
+    limit: u64,
+}
+
+static CACHE: OnceLock<Option<Cache>> = OnceLock::new();
+
+/// Sets the cache folder and its size limit. Called once, when the host starts.
+/// A negative or zero limit keeps the default of 4 GB.
+pub fn configure(dir: &Path, limit_mb: f64) {
+    let _ = CACHE.set(if dir.as_os_str().is_empty() {
+        None
+    } else {
+        let dir = dir.join("clips");
+        let _ = std::fs::create_dir_all(&dir);
+        let limit = if limit_mb > 0.0 {
+            (limit_mb * 1024.0 * 1024.0) as u64
+        } else {
+            4096 * 1024 * 1024
+        };
+        Some(Cache { dir, limit })
+    });
+}
+
+fn cache() -> Option<&'static Cache> {
+    CACHE.get().and_then(|cache| cache.as_ref())
+}
+
+impl Cache {
+    fn path(&self, key: &str) -> PathBuf {
+        self.dir.join(format!("{key}.clip"))
+    }
+
+    /// Writes the clip through a temporary file, then drops the oldest files
+    /// until the folder fits inside its limit again.
+    fn store(&self, key: &str, bytes: &[u8]) {
+        let path = self.path(key);
+        if crate::net::write_atomic(&path, bytes).is_err() {
+            let _ = std::fs::remove_file(path.with_extension("part"));
+            return;
+        }
+        self.prune();
+    }
+
+    fn prune(&self) {
+        let Ok(entries) = std::fs::read_dir(&self.dir) else {
+            return;
+        };
+        let mut files = Vec::new();
+        let mut total = 0u64;
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else { continue };
+            if !meta.is_file() {
+                continue;
+            }
+            total += meta.len();
+            files.push((meta.modified().ok(), meta.len(), entry.path()));
+        }
+        if total <= self.limit {
+            return;
+        }
+        // Oldest first. The clip just written is the newest, so it stays.
+        files.sort_by_key(|(when, _, _)| *when);
+        for (_, size, path) in files {
+            if total <= self.limit {
+                break;
+            }
+            if std::fs::remove_file(&path).is_ok() {
+                total = total.saturating_sub(size);
+            }
+        }
+    }
+}
 
 impl Clip {
     fn new() -> Clip {
@@ -36,6 +117,7 @@ impl Clip {
             finished: Mutex::new((false, None)),
             ready: Condvar::new(),
             last_progress: Mutex::new(std::time::Instant::now()),
+            from_disk: AtomicBool::new(false),
         }
     }
 
@@ -100,9 +182,10 @@ pub fn local_url(url: &str) -> String {
             }
         }
         let source = url.to_string();
+        let cache_key = key.clone();
         std::thread::Builder::new()
             .name("clip-memory".to_string())
-            .spawn(move || download(clip, source))
+            .spawn(move || download(clip, source, cache_key))
             .expect("clip thread");
     } else if let Some(position) = state.order.iter().position(|entry| entry == &key) {
         // Keep recently used clips at the back.
@@ -202,14 +285,31 @@ pub fn prefetch(url: &str) {
 /// reference network.
 const TRANSFER_ATTEMPTS: usize = 8;
 
-fn download(clip: Arc<Clip>, url: String) {
+fn download(clip: Arc<Clip>, url: String, key: String) {
+    // The drive comes first: a clip downloaded before is read from the cache,
+    // so the second start needs no network at all.
+    if let Some(cache) = cache() {
+        let path = cache.path(&key);
+        match std::fs::read(&path) {
+            Ok(bytes) if !bytes.is_empty() => {
+                clip.from_disk.store(true, Ordering::Relaxed);
+                finish(clip, Ok(bytes));
+                return;
+            }
+            Ok(_) => {
+                // An empty file is a broken cache entry, not a clip.
+                let _ = std::fs::remove_file(&path);
+            }
+            Err(_) => {}
+        }
+    }
     let mut body = Vec::new();
     let result = (|| -> Result<(), String> {
         // The address is used exactly as the catalog gave it. Rewriting an
         // Apple https clip to http used to hand the decoder whatever a proxy
         // answered for the plain-text URL (a 503 with an empty body), which
-        // opened as "not a video". TLS is verified by the WinHTTP layer, with
-        // Apple's CA pinned for Apple hosts.
+        // opened as "not a video". TLS is verified by rustls against the
+        // public roots plus the bundled Apple Root CA; see net.rs.
         let mut expected = 0.0f64;
         let mut attempt = 0usize;
         let mut last_error = String::new();
@@ -295,19 +395,44 @@ fn download(clip: Arc<Clip>, url: String) {
         }
         Ok(())
     })();
+    if result.is_ok() {
+        if let Some(cache) = cache() {
+            cache.store(&key, &body);
+        }
+    }
+    finish(clip, result.map(|()| body));
+}
+
+/// Publishes the outcome of a transfer, unless a waiter already gave up on it.
+fn finish(clip: Arc<Clip>, result: Result<Vec<u8>, String>) {
     let mut finished = clip.finished.lock().expect("clip lock");
     if finished.0 && finished.1.is_some() {
         // Already given up on by a waiter; late data must not turn it Ready.
         return;
     }
     match result {
-        Ok(()) => {
+        Ok(body) => {
             *clip.body.lock().expect("clip body") = Some(Arc::new(body));
             *finished = (true, None);
         }
         Err(error) => *finished = (true, Some(error)),
     }
     clip.ready.notify_all();
+}
+
+/// Where the body of `url` came from: the drive or the CDN.
+pub fn route(url: &str) -> String {
+    let key = key_for(url);
+    let state = store().lock().expect("store lock");
+    let from_disk = state
+        .clips
+        .get(&key)
+        .is_some_and(|clip| clip.from_disk.load(Ordering::Relaxed));
+    if from_disk {
+        "disk cache".to_string()
+    } else {
+        "https".to_string()
+    }
 }
 
 fn port() -> u16 {

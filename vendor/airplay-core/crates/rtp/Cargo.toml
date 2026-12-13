@@ -1,0 +1,15 @@
+[package]
+name = "rtp"
+description = "RTP/RTCP, джиттер-буфер, запросы повтора потерянных пакетов."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+chacha20poly1305.workspace = true

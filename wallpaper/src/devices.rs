@@ -439,31 +439,10 @@ impl Drop for Still {
     }
 }
 
-/// Fetches a catalog manifest into memory through WinHTTP.
+/// Fetches a catalog or a manifest into memory through the verified HTTPS
+/// client. Apple's chain is checked against the bundled Apple root.
 pub fn fetch_url(url: &str, limit: usize) -> Result<Vec<u8>, String> {
-    let url = CString::new(url).map_err(|error| error.to_string())?;
-    let mut out: *mut c_char = ptr::null_mut();
-    let mut size: c_int = 0;
-    let mut error = buffer(512);
-    let ok = unsafe {
-        http_fetch(
-            url.as_ptr(),
-            &mut out,
-            &mut size,
-            error.as_mut_ptr(),
-            error.len() as c_int,
-        )
-    };
-    if ok == 0 {
-        return Err(non_empty(error_text(&error), "catalog fetch failed"));
-    }
-    let bytes =
-        unsafe { std::slice::from_raw_parts(out as *const u8, size.max(0) as usize) }.to_vec();
-    unsafe { free(out as *mut c_void) };
-    if bytes.len() > limit {
-        return Err(format!("body is larger than {limit} bytes"));
-    }
-    Ok(bytes)
+    crate::net::fetch(url, limit)
 }
 
 /// Downloads a body to `destination`, keeping the prototype's certificate
@@ -505,10 +484,11 @@ fn non_empty(value: String, fallback: &str) -> String {
     }
 }
 
-/// A body read straight from WinHTTP. The core copies the chunks into its cache
-/// file itself, so nothing of the same size is staged on disk first.
+/// A body read from the CDN through the verified HTTPS client. The core copies
+/// the chunks into its cache file itself, so nothing of the same size is staged
+/// on disk first.
 pub struct Stream {
-    raw: *mut c_void,
+    body: crate::net::Body,
 }
 
 unsafe impl Send for Stream {}
@@ -521,47 +501,15 @@ impl Stream {
     /// Opens the body at `offset` bytes, so an interrupted transfer resumes
     /// where it stopped instead of downloading the whole clip again.
     pub fn open_at(url: &str, offset: f64) -> Result<Stream, String> {
-        let url = CString::new(url).map_err(|error| error.to_string())?;
-        let mut error = buffer(512);
-        let raw = unsafe {
-            http_stream_open_at(
-                url.as_ptr(),
-                offset,
-                error.as_mut_ptr(),
-                error.len() as c_int,
-            )
-        };
-        if raw.is_null() {
-            return Err(non_empty(error_text(&error), "download failed"));
-        }
-        Ok(Stream { raw })
+        crate::net::Body::open(url, offset).map(|body| Stream { body })
     }
 
     pub fn total(&self) -> f64 {
-        unsafe { http_stream_total(self.raw) }
+        self.body.total()
     }
 
     pub fn read(&self, buffer: &mut [u8]) -> Result<usize, String> {
-        let mut error = self::buffer(512);
-        let read = unsafe {
-            http_stream_read(
-                self.raw,
-                buffer.as_mut_ptr().cast(),
-                buffer.len() as c_int,
-                error.as_mut_ptr(),
-                error.len() as c_int,
-            )
-        };
-        if read < 0 {
-            return Err(non_empty(error_text(&error), "read failed"));
-        }
-        Ok(read as usize)
-    }
-}
-
-impl Drop for Stream {
-    fn drop(&mut self) {
-        unsafe { http_stream_close(self.raw) }
+        self.body.read(buffer)
     }
 }
 

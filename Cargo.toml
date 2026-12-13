@@ -1,5 +1,14 @@
 [workspace]
 members = ["wallpaper", "app", "airplay"]
+# The vendored glass engine is its own workspace: it keeps upstream's layout,
+# versions and licence fields exactly as released.
+exclude = [
+    "vendor/rust-glass",
+    "liquid-glass-engine",
+    # The vendored AirPlay core is its own workspace as well: its crates
+    # inherit version, licence and lints from its root manifest.
+    "vendor/airplay-core",
+]
 resolver = "2"
 
 [workspace.package]
@@ -30,6 +39,39 @@ windows = { version = "0.52", features = [
 # Windows; the vendored build script blocklists those AMX intrinsics.
 [patch.crates-io]
 ffmpeg-sys-next = { path = "vendor/ffmpeg-sys-next" }
+
+# The pinned AirPlay core builds the AAC-ELD configuration from a constant.
+# The vendored copy takes it from the sender's SETUP (`sr`, `spf`), drops the
+# four-byte silence marker instead of decoding it, and writes the config, the
+# first frame and a per-second summary of packets and decoded frames to the log.
+[patch."https://github.com/CorsairGuy/AirPlay"]
+audio = { path = "vendor/airplay-core/crates/audio" }
+audio_stream = { path = "vendor/airplay-core/crates/audio_stream" }
+base = { path = "vendor/airplay-core/crates/base" }
+capture = { path = "vendor/airplay-core/crates/capture" }
+clock = { path = "vendor/airplay-core/crates/clock" }
+codec = { path = "vendor/airplay-core/crates/codec" }
+companion = { path = "vendor/airplay-core/crates/companion" }
+crypto = { path = "vendor/airplay-core/crates/crypto" }
+device = { path = "vendor/airplay-core/crates/device" }
+fairplay = { path = "vendor/airplay-core/crates/fairplay" }
+hls = { path = "vendor/airplay-core/crates/hls" }
+ipc = { path = "vendor/airplay-core/crates/ipc" }
+mdns = { path = "vendor/airplay-core/crates/mdns" }
+mirror = { path = "vendor/airplay-core/crates/mirror" }
+mrp = { path = "vendor/airplay-core/crates/mrp" }
+pair = { path = "vendor/airplay-core/crates/pair" }
+rtp = { path = "vendor/airplay-core/crates/rtp" }
+rtsp = { path = "vendor/airplay-core/crates/rtsp" }
+video = { path = "vendor/airplay-core/crates/video" }
+coordinator = { path = "vendor/airplay-core/services/coordinator" }
+discovery = { path = "vendor/airplay-core/services/discovery" }
+identity = { path = "vendor/airplay-core/services/identity" }
+media = { path = "vendor/airplay-core/services/media" }
+remote = { path = "vendor/airplay-core/services/remote" }
+sessions = { path = "vendor/airplay-core/services/sessions" }
+timesync = { path = "vendor/airplay-core/services/timesync" }
+runtime = { path = "vendor/airplay-core/runtime" }
 
 [profile.release]
 lto = true

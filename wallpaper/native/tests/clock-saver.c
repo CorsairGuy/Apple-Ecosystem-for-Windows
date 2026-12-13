@@ -56,7 +56,7 @@ typedef struct {
   int valid;
 } Light;
 
-/* What one plate did over a run: how far its direction got from the material's
+/* What the glyphs did over a run: how far its direction got from the material's
  * fallback, and how far it moved at all. A low-contrast picture is supposed to
  * sit near the fallback at some frames (the reference blends towards it), so a
  * single sample proves nothing; the extremes do. */
@@ -127,32 +127,27 @@ static int open_clip(Video *video, const char *path) {
   return 1;
 }
 
-/* Plays for `seconds`, reporting what the face used as it goes, and returns
- * the last light of each plate. */
+/* Plays for `seconds`, reporting what the glyphs used as it goes. */
 static void run_clip(Video *video, void *clock, const char *label,
-                     double seconds, Track tracks[2]) {
+                     double seconds, Track tracks[1]) {
   ULONGLONG start = GetTickCount64();
   ULONGLONG next_report = 0;
   do {
     video_pump(video);
     Sleep(10);
     ULONGLONG elapsed = GetTickCount64() - start;
-    Light first = read_light(clock, 0);
-    Light second = read_light(clock, 1);
-    track(&tracks[0], first);
-    track(&tracks[1], second);
+    Light light = read_light(clock, 0);
+    track(&tracks[0], light);
     if (elapsed >= next_report) {
       printf("%-6s t=%4llums draws=%llu saver-ready=%d "
-             "light0=(%+.3f,%+.3f)%s light1=(%+.3f,%+.3f)%s\n",
+             "light=(%+.3f,%+.3f)%s\n",
              label, (unsigned long long)elapsed, clock_draws(clock),
-             video_saver_ready(video), first.x, first.y,
-             first.valid ? "" : " (none)", second.x, second.y,
-             second.valid ? "" : " (none)");
+             video_saver_ready(video), light.x, light.y,
+             light.valid ? "" : " (none)");
       next_report = elapsed + 400;
     }
   } while (GetTickCount64() - start < (ULONGLONG)(seconds * 1000.0));
   track(&tracks[0], read_light(clock, 0));
-  track(&tracks[1], read_light(clock, 1));
 }
 
 int main(int argc, char **argv) {
@@ -194,7 +189,7 @@ int main(int argc, char **argv) {
   clock_show(clock, 1);
   video_saver_enabled(video, 1);
 
-  Track tracks[2];
+  Track tracks[1];
   memset(tracks, 0, sizeof tracks);
   printf("fallback: (%+.3f,%+.3f) from the material's 136 degrees\n",
          kFallback[0], kFallback[1]);
@@ -214,21 +209,19 @@ int main(int argc, char **argv) {
     printf("FAIL: the face never drew on the saver chain\n");
     failures++;
   }
-  for (int i = 0; i < 2; i++) {
-    if (tracks[i].count < 2) {
-      printf("FAIL plate %d: the face never reported a light direction\n", i);
-      failures++;
-      continue;
-    }
-    printf("plate %d: max %.3f away from the fallback, %.3f of movement "
+  if (tracks[0].count < 2) {
+    printf("FAIL: the face never reported a light direction\n");
+    failures++;
+  } else {
+    printf("glyphs: max %.3f away from the fallback, %.3f of movement "
            "across %d samples\n",
-           i, tracks[i].away, spread(&tracks[i]), tracks[i].count);
-    if (tracks[i].away < 0.05) {
-      printf("FAIL plate %d: light stayed on the material's 136 degrees\n", i);
+           tracks[0].away, spread(&tracks[0]), tracks[0].count);
+    if (tracks[0].away < 0.05) {
+      printf("FAIL: light stayed on the material's 136 degrees\n");
       failures++;
     }
-    if (spread(&tracks[i]) < 0.05) {
-      printf("FAIL plate %d: light did not follow the picture\n", i);
+    if (spread(&tracks[0]) < 0.05) {
+      printf("FAIL: light did not follow the picture\n");
       failures++;
     }
   }

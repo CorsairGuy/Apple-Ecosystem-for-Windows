@@ -19,6 +19,19 @@ audio_stream = { git = "https://github.com/CorsairGuy/AirPlay", rev = "aee4aca" 
 mirror = { git = "https://github.com/CorsairGuy/AirPlay", rev = "aee4aca" }
 video = { git = "https://github.com/CorsairGuy/AirPlay", rev = "aee4aca" }
 hls = { git = "https://github.com/CorsairGuy/AirPlay", rev = "aee4aca" }
+audio = { git = "https://github.com/CorsairGuy/AirPlay", rev = "aee4aca" }
+cpal = "0.18"
 plist = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "time", "signal"] }
 tracing = "0.1"
+
+# The endpoint's own volume and mute, so the log says whether the monitor's
+# HDMI output is muted or at nought. Windows only.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
+    "Win32_System_Com",
+    "Win32_System_Variant",
+    "Win32_UI_Shell_PropertiesSystem",
+] }
