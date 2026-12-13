@@ -11,9 +11,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use media::control::{Command, Remote};
 use runtime::lifecycle::receiver as serve;
 
 use super::audio_out;
+use super::now_playing::NowPlaying;
 use super::photo::PhotoSink;
 use super::player;
 use super::video as windows_video;
@@ -91,6 +93,11 @@ pub fn default_state_dir() -> PathBuf {
 pub struct AirplayHandle {
     runtime: tokio::runtime::Runtime,
     receiver: Option<runtime::AirPlay>,
+    now_playing: Arc<NowPlaying>,
+    /// Play/pause/next/seek to the sender. The fullscreen player inside the
+    /// shared surface writes its actions to a file; the receiver forwards them
+    /// here, so the picture and the transport share one window.
+    remote: Remote,
 }
 
 impl AirplayHandle {
@@ -149,6 +156,10 @@ impl AirplayHandle {
             outputs = ?audio_out::outputs(),
             "звук: устройство вывода"
         );
+        let now_playing = Arc::new(NowPlaying::new(crate::now_playing::overlay_directory(
+            &config.state_dir,
+        )));
+        let remote = Remote::new();
         let options = serve::Options {
             name: config.name.clone(),
             port: config.port,
@@ -184,9 +195,9 @@ impl AirplayHandle {
             photo: Some(Arc::new(PhotoSink::new(photo_viewer))),
             profile: None,
             ownership: Default::default(),
-            remote: Default::default(),
+            remote: remote.clone(),
             mrp: serve::Mrp::Off,
-            events: Arc::new(media::events::NoEvents),
+            events: now_playing.clone(),
             volume_range_db: 30.0,
             apply_volume: true,
             source_version: SOURCE_VERSION.to_string(),
@@ -219,6 +230,8 @@ impl AirplayHandle {
         Ok(AirplayHandle {
             runtime,
             receiver: Some(receiver),
+            now_playing,
+            remote,
         })
     }
 
@@ -229,9 +242,35 @@ impl AirplayHandle {
             .unwrap_or(0)
     }
 
+    /// Sends a transport action from the shared surface's music player.
+    /// `false` when no sender has an audio session, so the UI can say so.
+    pub fn send_music(&self, action: &str) -> bool {
+        let command = match action.trim() {
+            "playpause" => Command::PlayPause,
+            "play" => Command::Play,
+            "pause" => Command::Pause,
+            "next" => Command::Next,
+            "previous" => Command::Previous,
+            other => {
+                let Some(seconds) = other.strip_prefix("seek ") else {
+                    return false;
+                };
+                let Ok(seconds) = seconds.trim().parse::<f64>() else {
+                    return false;
+                };
+                if !seconds.is_finite() || seconds < 0.0 {
+                    return false;
+                }
+                Command::Seek(seconds)
+            }
+        };
+        self.remote.send(command)
+    }
+
     pub fn stop(&mut self) {
         if let Some(receiver) = self.receiver.take() {
             self.runtime.block_on(receiver.stop());
+            self.now_playing.clear();
             tracing::info!("AirPlay receiver stopped");
             super::wire::lifecycle("receiver", "stopped");
         }

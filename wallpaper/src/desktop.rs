@@ -31,6 +31,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use wallpaper_core::dynamic::daycycle::LocalDate;
 use wallpaper_core::monitor::MonitorRect;
 
+extern "C" {
+    fn presentation_active(saver: isize) -> i32;
+    fn presentation_saver_state(saver: isize, active: i32);
+}
+
 pub fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -107,6 +112,7 @@ pub fn show_saver(hwnd: HWND, rect: MonitorRect, show: bool) -> bool {
         return false;
     }
     unsafe {
+        presentation_saver_state(hwnd.0, i32::from(show));
         if show {
             return SetWindowPos(
                 hwnd,
@@ -118,7 +124,7 @@ pub fn show_saver(hwnd: HWND, rect: MonitorRect, show: bool) -> bool {
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             )
             .is_ok();
-        } else if IsWindowVisible(hwnd).as_bool() {
+        } else if presentation_active(hwnd.0) == 0 && IsWindowVisible(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
     }

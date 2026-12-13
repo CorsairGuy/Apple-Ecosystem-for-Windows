@@ -27,12 +27,20 @@ fn main() {
     println!("cargo:rerun-if-changed=native/video.c");
     println!("cargo:rerun-if-changed=native/still.c");
     println!("cargo:rerun-if-changed=native/http.c");
-    println!("cargo:rerun-if-changed=native/clock.c");
-    println!("cargo:rerun-if-changed=native/clock.h");
-    println!("cargo:rerun-if-changed=native/glass_v2.c");
-    println!("cargo:rerun-if-changed=native/glass_v2.h");
-    println!("cargo:rerun-if-changed=native/glass_clock.c");
-    println!("cargo:rerun-if-changed=native/glass_clock.h");
+    println!("cargo:rerun-if-changed=native/overlay.c");
+    println!("cargo:rerun-if-changed=native/clock_rust.c");
+    println!("cargo:rerun-if-changed=native/clock_engine.c");
+    println!("cargo:rerun-if-changed=native/clock_engine.h");
+    println!("cargo:rerun-if-changed=../glass/include/glass.h");
+    println!("cargo:rerun-if-changed=../glass/src/glass.c");
+    println!("cargo:rerun-if-changed=../glass/src/glass_ios_metrics.c");
+    println!("cargo:rerun-if-changed=../glass/include/glass_ios_metrics.h");
+    println!("cargo:rerun-if-changed=../glass/src/glass_cpu.c");
+    println!("cargo:rerun-if-changed=../glass/src/glass_win32.c");
+    println!("cargo:rerun-if-changed=native/clock-outline.h");
+    println!("cargo:rerun-if-changed=native/clock-union.h");
+    println!("cargo:rerun-if-changed=native/overlay.h");
+    println!("cargo:rerun-if-changed=native/rust-glass-layer.h");
     println!("cargo:rerun-if-env-changed=PKG_CONFIG_PATH");
 
     let packages = [
@@ -66,14 +74,12 @@ fn main() {
 
     let mut build = cc::Build::new();
     build
-        .files(["native/video.c", "native/still.c", "native/http.c", "native/clock.c",
-                "native/glass_v2.c", "native/glass_clock.c"])
+        .files(["native/video.c", "native/still.c", "native/http.c", "native/overlay.c",
+                "native/clock_rust.c", "native/clock_engine.c", "../glass/src/glass.c",
+                "../glass/src/glass_ios_metrics.c", "../glass/src/glass_cpu.c", "../glass/src/glass_win32.c"])
         .include("native")
+        .include("../glass/include")
         .warnings(false)
-        // The clock face is the V2 engine in the C layer (glass_clock.c): it
-        // draws on the presenting device, from the frame's own texture, and
-        // needs no CPU copy and no second engine. native/clock_engine.c, the
-        // band readback wrapper around the rust-glass crate, is not built.
         // The D3D11 helpers are marked unstable in the GStreamer headers; the
         // device and memory pools this file uses have been stable in practice
         // since 1.22. The define only silences the header's notice.
@@ -105,6 +111,7 @@ fn main() {
         "windowscodecs",
         "gdi32",
         "msimg32",
+        "gdiplus",
         "user32",
         "dwmapi",
         "wtsapi32",

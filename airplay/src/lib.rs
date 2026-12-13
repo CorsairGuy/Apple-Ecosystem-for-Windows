@@ -6,6 +6,7 @@
 //! fullscreen HLS player, the photo window, and the process hooks they need.
 
 pub mod audio_out;
+pub mod now_playing;
 pub mod photo;
 pub mod player;
 pub mod receiver;

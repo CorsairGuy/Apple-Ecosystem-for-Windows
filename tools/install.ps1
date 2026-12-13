@@ -36,6 +36,8 @@ function Invoke-Build {
     try {
         & rustup run stable-x86_64-pc-windows-gnu cargo build --release -p apple-ecosystem
         if ($LASTEXITCODE -ne 0) { throw "cargo build failed with $LASTEXITCODE" }
+        & 'C:\msys64\usr\bin\bash.exe' airplay/native/build.sh
+        if ($LASTEXITCODE -ne 0) { throw "AirPlay helper build failed with $LASTEXITCODE" }
     } finally {
         Pop-Location
     }
@@ -79,14 +81,24 @@ public static extern System.IntPtr SendMessage(System.IntPtr window, uint messag
     }
 }
 
-function Copy-Helpers {
-    $helpers = Join-Path $root 'airplay\bin'
-    if (-not (Test-Path (Join-Path $helpers 'dexp-gst-player.exe'))) {
-        throw "AirPlay helpers are missing in $helpers; run 'bash airplay/native/build.sh' first"
+$helpers = Join-Path $root 'airplay\bin'
+$helperFiles = 'dexp-gst-player.exe', 'video-viewer.exe', 'photo-viewer.exe', 'rust_glass_layer.dll'
+
+function Test-Helpers {
+    foreach ($file in $helperFiles) {
+        if (-not (Test-Path -LiteralPath (Join-Path $helpers $file) -PathType Leaf)) {
+            return $false
+        }
     }
+    return $true
+}
+
+function Copy-Helpers {
     $destination = Join-Path $InstallDir 'airplay'
     New-Item -ItemType Directory -Force -Path $destination | Out-Null
-    Copy-Item -Force (Join-Path $helpers '*.exe') $destination
+    foreach ($file in $helperFiles) {
+        Copy-WithRetry (Join-Path $helpers $file) (Join-Path $destination $file)
+    }
 }
 
 function Write-Launcher {
@@ -135,7 +147,8 @@ function Write-Shortcut([string]$script) {
     return $link
 }
 
-if ($Build -or (Test-Stale)) { Invoke-Build }
+if ($Build -or (Test-Stale) -or -not (Test-Helpers)) { Invoke-Build }
+if (-not (Test-Helpers)) { throw "AirPlay helpers are missing in $helpers" }
 if (-not (Test-Path $built)) { throw "The release binary is missing: $built" }
 
 # Windows keeps a just-stopped executable mapped for a moment; retry the

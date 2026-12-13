@@ -94,19 +94,33 @@ async fn receive_stream(
     let mut header = [0u8; HEADER_LEN];
     let mut payload = Vec::new();
     let mut frames = 0u64;
+    let mut bytes = 0u64;
+    // The last packet, so the end of the stream can say whether it stopped
+    // mid-packet, went silent, or was closed by the sender: "the stream ended"
+    // alone cannot tell those apart and they mean different things.
+    let mut last = std::time::Instant::now();
+    let mut reason = "sender closed the connection";
     loop {
-        if !read(&mut conn, &mut header).await {
-            break;
+        match read(&mut conn, &mut header).await {
+            Ok(()) => {}
+            Err(why) => {
+                reason = why;
+                break;
+            }
         }
         let h = Header::parse(&header);
         if h.payload_len > MAX_PAYLOAD {
             warn!(len = h.payload_len, "видеопакет слишком большой");
+            reason = "declared length over the limit";
             break;
         }
         payload.resize(h.payload_len, 0);
-        if !read(&mut conn, &mut payload).await {
+        if let Err(why) = read(&mut conn, &mut payload).await {
+            reason = why;
             break;
         }
+        last = std::time::Instant::now();
+        bytes += (HEADER_LEN + h.payload_len) as u64;
         match h.kind {
             PacketKind::Frame => {
                 if let Some(cipher) = cipher.as_mut() {
@@ -134,27 +148,46 @@ async fn receive_stream(
                 } else {
                     Codec::H264
                 };
-                info!(?codec, len = payload.len(), "параметры видео");
+                match crate::config_info(codec, &payload) {
+                    Some(config) => info!(
+                        ?codec,
+                        len = payload.len(),
+                        profile = config.profile,
+                        level = config.level,
+                        nal_length_size = config.nal_length_size,
+                        parameter_sets = config.parameter_sets,
+                        "параметры видео"
+                    ),
+                    None => warn!(
+                        ?codec,
+                        len = payload.len(),
+                        "параметры видео не разобраны"
+                    ),
+                }
                 sink.config(codec, &payload);
             }
             other => debug!(?other, len = payload.len(), "видеопакет"),
         }
     }
-    info!(frames, "видеопоток закончился");
+    info!(
+        frames,
+        bytes,
+        idle_ms = last.elapsed().as_millis() as u64,
+        reason,
+        "видеопоток закончился"
+    );
     sink.end();
 }
 
-async fn read(conn: &mut tokio::net::TcpStream, buf: &mut [u8]) -> bool {
+/// Reads exactly `buf`. The error is a short reason for the log line at the
+/// end of the stream: silence long enough to count as a dead sender, a
+/// connection closed by the sender, or a transport error inside a packet.
+async fn read(conn: &mut tokio::net::TcpStream, buf: &mut [u8]) -> Result<(), &'static str> {
     match tokio::time::timeout(READ_TIMEOUT, conn.read_exact(buf)).await {
-        Ok(Ok(_)) => true,
-        Ok(Err(e)) => {
-            debug!("видеопоток: {e}");
-            false
-        }
-        Err(_) => {
-            debug!("видеопоток: тишина {READ_TIMEOUT:?}");
-            false
-        }
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => Err("sender closed the connection"),
+        Ok(Err(_)) => Err("transport error"),
+        Err(_) => Err("silence for the read timeout"),
     }
 }
 

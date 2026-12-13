@@ -147,6 +147,12 @@ fn system_proxy() -> Option<String> {
 }
 
 fn main() {
+    if std::env::var_os("APPLE_GLASS_LAYER").is_none() {
+        let glass = helper_path("rust_glass_layer.dll", "APPLE_GLASS_LAYER");
+        if let Ok(glass) = glass.canonicalize() {
+            std::env::set_var("APPLE_GLASS_LAYER", glass);
+        }
+    }
     init_logs();
     certs::install();
     share_proxy_with_gstreamer();
@@ -220,6 +226,9 @@ fn main() {
     add_icon(tray);
     unsafe {
         let _ = SetTimer(tray, 1, 1000, None);
+        // Transport clicks in the shared music player are local files; poll
+        // them faster than the status tooltip so a pause feels immediate.
+        let _ = SetTimer(tray, 2, 200, None);
     }
     TASKBAR_CREATED.store(
         unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
@@ -428,6 +437,29 @@ fn report_file(name: &str, text: &str) {
     let directory = config::app_dir().join("logs");
     let _ = std::fs::create_dir_all(&directory);
     let _ = std::fs::write(directory.join(name), format!("{text}\n"));
+}
+
+/// Forwards one transport action written by the music player in the shared
+/// surface. The file is removed before it is sent, so a repeated click is a new
+/// action rather than the same one replayed.
+fn forward_music_command() {
+    let path = config::app_dir().join("overlay").join("music-command.ini");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let _ = std::fs::remove_file(&path);
+    let action = text.trim();
+    if action.is_empty() {
+        return;
+    }
+    let state = app().lock().expect("app lock");
+    let Some(airplay) = &state.airplay else {
+        return;
+    };
+    match airplay.send_music(action) {
+        true => tracing::info!(action, "music command forwarded"),
+        false => tracing::debug!(action, "music command ignored: no sender"),
+    }
 }
 
 fn toggle_pause() {
@@ -669,8 +701,12 @@ unsafe extern "system" fn tray_proc(
             LRESULT(0)
         }
         WM_TIMER => {
-            update_tooltip();
-            sync_icon(hwnd);
+            if wparam.0 == 2 {
+                forward_music_command();
+            } else {
+                update_tooltip();
+                sync_icon(hwnd);
+            }
             LRESULT(0)
         }
         WM_SETTINGCHANGE => {

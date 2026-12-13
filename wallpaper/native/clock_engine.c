@@ -84,15 +84,13 @@ typedef struct ClockEngine {
   /* Diagnostics: how many frames waited for the face, how many it delivered
    * in time, and what the wait cost on average. Only filled with
    * APPLE_CLOCK_TRACE set. */
+  int trace;
   int probed;
   int probe_ok;
   double probe_ms;
   char error[256];
 } ClockEngine;
 
-/* One clock face per process: the saver owns a single window. */
-static ClockEngine *engine;
-static int engine_failed;
 
 static void band_release(Band *band) {
   if (band->staging) band->staging->lpVtbl->Release(band->staging);
@@ -279,45 +277,43 @@ static int engine_take_device(ClockEngine *e, ID3D11Texture2D *target) {
   return 1;
 }
 
-static ClockEngine *engine_create(ID3D11Texture2D *target) {
-  ClockEngine *e = (ClockEngine *)calloc(1, sizeof *e);
-  if (!e) return NULL;
-  e->face = glass_rt_create();
-  if (!e->face || !engine_take_device(e, target)) {
-    engine = e;
-    clock_engine_destroy();
+ClockEngine *clock_engine_create(void) {
+  ClockEngine *engine = calloc(1, sizeof *engine);
+  if (!engine) return NULL;
+  engine->trace = getenv("APPLE_CLOCK_TRACE") != NULL;
+  engine->face = glass_rt_create();
+  if (!engine->face) {
+    free(engine);
     return NULL;
   }
-  return e;
+  return engine;
 }
 
-int clock_engine_draw(ID3D11Texture2D *target, int width, int height,
-                      double time) {
-  if (engine_failed || !target || width < 8 || height < 8) return 0;
-  if (!engine) {
-    engine = engine_create(target);
-    if (!engine) {
-      engine_failed = 1;
-      return 0;
-    }
-  } else if (!engine->context && !engine_take_device(engine, target)) {
-    engine_failed = 1;
-    return 0;
+int clock_engine_draw(ClockEngine *engine, ID3D11Texture2D *target, int width,
+                      int height, double time) {
+  if (!engine || !target || width < 8 || height < 8) return 0;
+  ID3D11Device *target_device = NULL;
+  target->lpVtbl->GetDevice(target, &target_device);
+  if (!target_device) return 0;
+  if (engine->device && engine->device != target_device) {
+    band_release(&engine->time_band);
+    band_release(&engine->date_band);
+    engine->context->lpVtbl->Release(engine->context);
+    engine->device->lpVtbl->Release(engine->device);
+    engine->context = NULL;
+    engine->device = NULL;
+    engine->frames = 0;
   }
+  target_device->lpVtbl->Release(target_device);
+  if (!engine->context && !engine_take_device(engine, target)) return 0;
   int time_region[4], date_region[4];
   if (!glass_rt_region(0, width, height, time_region)) return 0;
   if (!glass_rt_region(1, width, height, date_region)) return 0;
   if (!band_resize(&engine->time_band, engine->device, time_region)) return 0;
   band_resize(&engine->date_band, engine->device, date_region);
-  static int trace;
-  static int traced;
-  if (!traced) {
-    trace = getenv("APPLE_CLOCK_TRACE") != NULL;
-    traced = 1;
-  }
-  double started = trace ? now_ms() : 0.0;
+  double started = engine->trace ? now_ms() : 0.0;
   int drawn = band_draw(engine, &engine->time_band, 0, target, width, height, time, 1);
-  if (trace) {
+  if (engine->trace) {
     engine->probed++;
     engine->probe_ms += now_ms() - started;
     engine->probe_ok += engine->time_band.fresh;
@@ -341,22 +337,8 @@ int clock_engine_draw(ID3D11Texture2D *target, int width, int height,
 /* Builds the face before any frame is shown: the first frame of the glass
  * compiles its shaders, and a saver that opened on that frame waited for it.
  * The practice frame's pixels are thrown away by the engine. */
-void clock_engine_warm(int width, int height) {
-  if (engine_failed || width < 8 || height < 8) return;
-  if (!engine) {
-    engine = (ClockEngine *)calloc(1, sizeof *engine);
-    if (!engine) {
-      engine_failed = 1;
-      return;
-    }
-    engine->face = glass_rt_create();
-    if (!engine->face) {
-      free(engine);
-      engine = NULL;
-      engine_failed = 1;
-      return;
-    }
-  }
+void clock_engine_warm(ClockEngine *engine, int width, int height) {
+  if (!engine || width < 8 || height < 8) return;
   int surface[2] = {width, height};
   for (int band = 0; band < 2; band++) {
     int region[4];
@@ -365,11 +347,7 @@ void clock_engine_warm(int width, int height) {
   }
 }
 
-/* 1 when the engine could not be created at all, so the caller may use its
- * own face instead. */
-int clock_engine_failed(void) { return engine_failed; }
-
-void clock_engine_destroy(void) {
+void clock_engine_destroy(ClockEngine *engine) {
   if (!engine) return;
   band_release(&engine->time_band);
   band_release(&engine->date_band);
@@ -377,6 +355,4 @@ void clock_engine_destroy(void) {
   if (engine->context) engine->context->lpVtbl->Release(engine->context);
   if (engine->device) engine->device->lpVtbl->Release(engine->device);
   free(engine);
-  engine = NULL;
-  engine_failed = 0;
 }

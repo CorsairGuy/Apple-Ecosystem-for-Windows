@@ -105,31 +105,120 @@ pub trait VideoSink: Send {
     /// достаёт из них SPS/PPS. Приходит в начале и при смене ориентации или
     /// разрешения.
     fn config(&mut self, codec: Codec, record: &[u8]);
-    /// Кадр: NAL-блоки с 4-байтовой длиной (формат AVCC), уже расшифрованные.
-    /// `pts_ns` — время показа по часам отправителя (NTP), нс.
+    /// Кадр: NAL-блоки с длиной, объявленной в `avcC`/`hvcC`, уже
+    /// расшифрованные. `pts_ns` — время показа по часам отправителя (NTP), нс.
     fn frame(&mut self, pts_ns: u64, nals: &[u8]);
     /// Поток закончился.
     fn end(&mut self) {}
 }
 
+/// Decoder configuration without exposing its bytes or a key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConfigInfo {
+    pub profile: u8,
+    pub level: u8,
+    pub nal_length_size: u8,
+    pub parameter_sets: u8,
+}
+
+/// Reads profile, level and NAL length size from `avcC` or `hvcC`.
+pub fn config_info(codec: Codec, record: &[u8]) -> Option<ConfigInfo> {
+    match codec {
+        Codec::H264 => {
+            let record = h264_record(record)?;
+            let length = record.get(4).copied()? & 0x03;
+            let profile = *record.get(1)?;
+            let level = *record.get(3)?;
+            let mut pos = 5;
+            let sps = *record.get(pos)? & 0x1F;
+            pos += 1;
+            for _ in 0..sps {
+                let len = u16::from_be_bytes([*record.get(pos)?, *record.get(pos + 1)?]) as usize;
+                pos = pos.checked_add(2 + len)?;
+                record.get(pos)?;
+            }
+            let pps = *record.get(pos)?;
+            Some(ConfigInfo {
+                profile,
+                level,
+                nal_length_size: length + 1,
+                parameter_sets: sps.saturating_add(pps),
+            })
+        }
+        Codec::H265 => {
+            let record = hevc_record(record)?;
+            let length = record.get(21).copied()? & 0x03;
+            let arrays = *record.get(22)?;
+            Some(ConfigInfo {
+                profile: *record.get(1)?,
+                level: *record.get(12)?,
+                nal_length_size: length + 1,
+                parameter_sets: arrays,
+            })
+        }
+    }
+}
+
+/// NAL length bytes declared by the decoder configuration.
+pub fn nal_length_size(codec: Codec, record: &[u8]) -> Option<usize> {
+    config_info(codec, record).map(|info| usize::from(info.nal_length_size))
+}
+
 /// NAL-блоки AVCC → Annex B (стартовые коды вместо длин), на месте:
 /// длина и стартовый код занимают по 4 байта.
 pub fn avcc_to_annex_b(nals: &mut [u8]) {
-    let mut pos = 0;
-    while pos + 4 <= nals.len() {
-        let len = u32::from_be_bytes(nals[pos..pos + 4].try_into().unwrap()) as usize;
-        nals[pos..pos + 4].copy_from_slice(&[0, 0, 0, 1]);
-        pos += 4 + len;
+    if let Ok(converted) = avcc_to_annex_b_with_size(nals, 4) {
+        nals.copy_from_slice(&converted);
     }
+}
+
+/// NAL-блоки AVCC → Annex B с длиной, объявленной в `avcC`/`hvcC`.
+/// Возвращает новый буфер: при длине 1–2 байта стартовый код шире поля
+/// длины, и запись на месте затронула бы начало NAL. Ошибка на нулевой,
+/// неполной или выходящей за буфер длине не даёт молча показать чёрный кадр.
+pub fn avcc_to_annex_b_with_size(nals: &[u8], length_size: usize) -> Result<Vec<u8>, ()> {
+    if !(1..=4).contains(&length_size) {
+        return Err(());
+    }
+    let mut out = Vec::with_capacity(nals.len().saturating_add(8));
+    let mut pos = 0;
+    while pos < nals.len() {
+        let end = pos.checked_add(length_size).ok_or(())?;
+        let len = nals
+            .get(pos..end)
+            .ok_or(())?
+            .iter()
+            .fold(0usize, |value, byte| (value << 8) | usize::from(*byte));
+        if len == 0 {
+            return Err(());
+        }
+        let payload = end.checked_add(len).ok_or(())?;
+        let data = nals.get(end..payload).ok_or(())?;
+        out.extend_from_slice(&[0, 0, 0, 1]);
+        out.extend_from_slice(data);
+        pos = payload;
+    }
+    Ok(out)
 }
 
 /// Наборы параметров (VPS, SPS, PPS) из пакета настроек в виде Annex B:
 /// годятся и в начало дампа, и в `extradata` декодера.
 pub fn parameter_sets(codec: Codec, record: &[u8]) -> Option<Vec<u8>> {
     match codec {
-        Codec::H264 => avc_config_to_annex_b(record),
+        Codec::H264 => avc_config_to_annex_b(h264_record(record)?),
         Codec::H265 => hevc_config_to_annex_b(hevc_record(record)?),
     }
+}
+
+/// Raw `avcC`, or the `avcC` box inside an `avc1`/`avc3` sample description.
+fn h264_record(payload: &[u8]) -> Option<&[u8]> {
+    if payload.first() == Some(&1) && payload.get(4).is_some() {
+        return Some(payload);
+    }
+    let tag = payload.windows(4).position(|w| w == b"avcC")?;
+    let size_at = tag.checked_sub(4)?;
+    let size = u32::from_be_bytes(payload.get(size_at..tag)?.try_into().ok()?) as usize;
+    payload.get(tag + 4..size_at.checked_add(size)?)
 }
 
 /// SPS и PPS из записи `avcC` в виде Annex B.
@@ -193,16 +282,23 @@ pub fn hevc_config_to_annex_b(record: &[u8]) -> Option<Vec<u8>> {
 /// Для проверки и отладки: `ffplay -f h264 файл` (`-f hevc` для H.265).
 pub struct AnnexBWriter<W: std::io::Write + Send> {
     out: W,
+    nal_length_size: usize,
 }
 
 impl<W: std::io::Write + Send> AnnexBWriter<W> {
     pub fn new(out: W) -> Self {
-        Self { out }
+        Self {
+            out,
+            nal_length_size: 4,
+        }
     }
 }
 
 impl<W: std::io::Write + Send> VideoSink for AnnexBWriter<W> {
     fn config(&mut self, codec: Codec, record: &[u8]) {
+        if let Some(size) = nal_length_size(codec, record) {
+            self.nal_length_size = size;
+        }
         match parameter_sets(codec, record) {
             Some(ps) => {
                 let _ = self.out.write_all(&ps);
@@ -212,8 +308,17 @@ impl<W: std::io::Write + Send> VideoSink for AnnexBWriter<W> {
     }
 
     fn frame(&mut self, _pts_ns: u64, nals: &[u8]) {
-        let mut data = nals.to_vec();
-        avcc_to_annex_b(&mut data);
+        let data = match avcc_to_annex_b_with_size(nals, self.nal_length_size) {
+            Ok(data) => data,
+            Err(()) => {
+                tracing::warn!(
+                    length_size = self.nal_length_size,
+                    len = nals.len(),
+                    "не разобрать длины NAL видео"
+                );
+                return;
+            }
+        };
         let _ = self.out.write_all(&data);
     }
 
@@ -238,9 +343,14 @@ mod tests {
 
     #[test]
     fn annex_b_conversion() {
-        let mut nals = vec![0, 0, 0, 2, 0x65, 0xAA, 0, 0, 0, 1, 0x41];
+        let mut nals = vec![
+            0, 0, 0, 5, 0x65, 0xAA, 1, 2, 3, 0, 0, 0, 4, 0x41, 4, 5, 6,
+        ];
         avcc_to_annex_b(&mut nals);
-        assert_eq!(nals, [0, 0, 0, 1, 0x65, 0xAA, 0, 0, 0, 1, 0x41]);
+        assert_eq!(
+            nals,
+            [0, 0, 0, 1, 0x65, 0xAA, 1, 2, 3, 0, 0, 0, 1, 0x41, 4, 5, 6]
+        );
 
         // avcC: версия, профиль, совместимость, уровень, 0xFF, 1 SPS, 1 PPS.
         let record = [
@@ -250,6 +360,35 @@ mod tests {
             avc_config_to_annex_b(&record).unwrap(),
             [0, 0, 0, 1, 0x67, 0x64, 0, 0, 0, 1, 0x68]
         );
+
+        // The length field is declared by avcC, not fixed at four bytes.
+        let short = [0, 6, 0x65, 0xAA, 1, 2, 3, 4, 0, 5, 0x41, 5, 6, 7, 8];
+        assert_eq!(
+            avcc_to_annex_b_with_size(&short, 2).unwrap(),
+            [0, 0, 0, 1, 0x65, 0xAA, 1, 2, 3, 4, 0, 0, 0, 1, 0x41, 5, 6, 7, 8]
+        );
+
+        // A truncated or empty NAL must fail instead of reading into the next.
+        assert!(avcc_to_annex_b_with_size(&[0, 0, 0, 9, 0x65], 4).is_err());
+        assert!(avcc_to_annex_b_with_size(&[0, 0, 0, 0], 4).is_err());
+
+        let mut config = record.to_vec();
+        config[4] = 0xFD; // lengthSizeMinusOne = 1
+        assert_eq!(nal_length_size(Codec::H264, &config), Some(2));
+        assert_eq!(config_info(Codec::H264, &config).unwrap().profile, 0x64);
+
+        // A sample description carries the same record in an avcC box.
+        let mut entry = vec![0, 0, 0, 0];
+        entry.extend_from_slice(b"avc1");
+        entry.extend_from_slice(&[0; 78]);
+        entry.extend_from_slice(&((record.len() + 8) as u32).to_be_bytes());
+        entry.extend_from_slice(b"avcC");
+        entry.extend_from_slice(&record);
+        assert_eq!(
+            parameter_sets(Codec::H264, &entry).unwrap(),
+            [0, 0, 0, 1, 0x67, 0x64, 0, 0, 0, 1, 0x68]
+        );
+        assert_eq!(nal_length_size(Codec::H264, &entry), Some(4));
     }
 
     #[test]

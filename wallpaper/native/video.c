@@ -194,6 +194,7 @@ struct Video {
    * step; the sequence must be closed or no frame is ever delivered again. */
   int stepping;
   int saver_enabled;
+  int saver_suspended;
   gint presented;
   gint saver_frames;
   /* Drawn into the saver's back buffer before it is presented: the clock face,
@@ -467,7 +468,7 @@ static int create_presenter(Video *v, GstD3D11Device *device, int width,
             presenter_failure(v, "the saver composition target", hr);
           } else {
             hr = v->saver_visual->lpVtbl->SetContent(
-                v->saver_visual, (IUnknown *)v->saver_chain);
+                v->saver_visual, v->saver_suspended ? NULL : (IUnknown *)v->saver_chain);
             if (SUCCEEDED(hr))
               hr = v->saver_target->lpVtbl->SetRoot(v->saver_target,
                                                     v->saver_visual);
@@ -799,6 +800,18 @@ Video *video_new(HWND desktop, HWND saver, int width, int height, char *error,
   g_signal_connect(v->sink, "new-sample", G_CALLBACK(on_sample), v);
   g_signal_connect(v->sink, "new-preroll", G_CALLBACK(on_preroll), v);
   return v;
+}
+
+void video_saver_suspend(Video *v, int suspend) {
+  if (!v) return;
+  suspend = suspend ? 1 : 0;
+  if (v->saver_suspended == suspend) return;
+  v->saver_suspended = suspend;
+  if (!v->composition || !v->saver_visual) return;
+  HRESULT hr = v->saver_visual->lpVtbl->SetContent(
+      v->saver_visual,
+      suspend ? NULL : (IUnknown *)v->saver_chain);
+  if (SUCCEEDED(hr)) v->composition->lpVtbl->Commit(v->composition);
 }
 
 void video_saver_enabled(Video *v, int enabled) {

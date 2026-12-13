@@ -1,0 +1,895 @@
+{
+  "schema": "glass-evidence/1",
+  "generated": "2026-12-06",
+  "binaries": [
+    {
+      "id": "ios27.2-dsc",
+      "platform": "iOS",
+      "version": "27.2 (26B?)",
+      "arch": "arm64e",
+      "path": "C:/Users/admin/Documents/Codex/2026-12-02/new-chat/work/ios/dyld/dyld_shared_cache_arm64e",
+      "images": [
+        "QuartzCore",
+        "RenderBox",
+        "DesignLibrary",
+        "CoreMaterial3D",
+        "SwiftUI",
+        "SwiftUICore",
+        "CoverSheetKit",
+        "PosterKit"
+      ],
+      "notes": "Unslid virtual addresses. Extract with `ipsw dyld extract`."
+    },
+    {
+      "id": "macos26-dsc",
+      "platform": "macOS",
+      "version": "26B123 (Tahoe?)",
+      "arch": "arm64e",
+      "path": "C:/Users/admin/Documents/Codex/2026-12-02/new-chat/work/macos/dsc-26B123-arm64e/dyld_shared_cache_arm64e",
+      "images": [
+        "QuartzCore",
+        "RenderBox"
+      ],
+      "notes": "Multi-file cache (.01..N). Not yet fully traced in this pass."
+    },
+    {
+      "id": "ios-metallib",
+      "platform": "iOS",
+      "kind": "metallib",
+      "path": "C:/Users/admin/Documents/Codex/2026-12-03/https-github-com-corsairguy-airplay-blob/work/clock-investigation/ios-glass",
+      "files": {
+        "QuartzCore.metallib": "10964496 bytes",
+        "RenderBox.metallib": "1948604 bytes",
+        "CoreMaterial3D.metallib": "2591540 bytes",
+        "DesignLibrary.metallib": "28892 bytes"
+      },
+      "notes": "Decoded to AIR/LLVM IR by previous extraction scripts. SHA-256 recorded in FINDINGS.md."
+    },
+    {
+      "id": "macos-metallib",
+      "platform": "macOS",
+      "kind": "metallib",
+      "path": "C:/Users/admin/Documents/Codex/2026-12-03/https-github-com-corsairguy-airplay-blob/work/clock-investigation/macos-glass",
+      "files": {
+        "default.metallib": "187944240 bytes (QuartzCore)",
+        "renderbox/default.metallib": "2017012 bytes",
+        "renderbox/archive.metallib": "18773952 bytes"
+      },
+      "notes": "Extracted from 022-22150-174.dmg with 7-Zip. Not decoded to IR on Windows (no metal tools)."
+    }
+  ],
+  "entries": [
+    {
+      "id": "qc-glass-background-render",
+      "binary": "ios27.2-dsc/QuartzCore",
+      "symbol": "CA::OGL::GlassBackgroundFilter::render",
+      "address": "0x184373834",
+      "status": "CONFIRMED-ADDRESS",
+      "confirmed_by": "ipsw dyld disass (this pass, prologue + body present)",
+      "reads": [
+        {
+          "key": "inputInnerRefractionAmount",
+          "atom": "0x195",
+          "fallback": -150,
+          "instr": "0x184373e14"
+        },
+        {
+          "key": "inputInnerRefractionHeight",
+          "atom": "0x196",
+          "fallback": 60,
+          "instr": "0x184373e2c"
+        },
+        {
+          "key": "inputOuterRefractionAmount",
+          "atom": "0x1a5",
+          "fallback": 100,
+          "instr": "0x184373e44"
+        },
+        {
+          "key": "inputOuterRefractionHeight",
+          "atom": "0x1a6",
+          "fallback": 50,
+          "instr": "0x184373e5c"
+        },
+        {
+          "key": "inputBlurRadius",
+          "atom": "0x175",
+          "fallback": 30,
+          "instr": "0x184373e98"
+        },
+        {
+          "key": "inputBlurOpacity0..3",
+          "atom": "0x170..173",
+          "fallback": [
+            1,
+            0.1,
+            0.1,
+            0.4
+          ],
+          "instr": "0x184373f94..0x184373fdc"
+        },
+        {
+          "key": "inputBlurDistance0..3",
+          "atom": "0x167..16a",
+          "fallback": [
+            -450,
+            -3,
+            -0.0,
+            0
+          ],
+          "instr": "0x184374048..0x184374088"
+        }
+      ],
+      "alpha_transform": "p0, p0-p1, p1-p2, p2-p3 at 0x184374890-0x1843748a4, stored context offsets 0x150..0x15c",
+      "distance_store": "0x184374b84 onward, context offsets 0x160..0x16c",
+      "status_full": "PARTIAL",
+      "note": "Fallback values only. These are NOT the active clock uniforms."
+    },
+    {
+      "id": "ios-text-frosted-witness",
+      "binary": "ios27.2-dsc/DesignLibrary",
+      "symbol": "TextRegularFrostedSpec.Schema witness",
+      "address": "0x18c109448",
+      "status": "CONFIRMED-ADDRESS",
+      "confirmed_by": "ipsw dyld disass (this pass): calls 0x18c107c94 then returns",
+      "behavior": "calls legacy constructor 0x18c107c94",
+      "note": "The 10.0 blur-radius override is reported by previous pass at metadata +0x14; not re-read in this pass."
+    },
+    {
+      "id": "ios-textspec-converter",
+      "binary": "ios27.2-dsc/DesignLibrary",
+      "symbol": "TextSpec -> Parameters.Blur/Refraction converter (candidate)",
+      "address": "0x18c105c0c",
+      "status": "CONFIRMED-ADDRESS",
+      "confirmed_by": "ipsw dyld disass (this pass): prologue present, body reads metadata",
+      "note": "Field mapping reported by previous pass; see TEXT-RECIPE-CODE.md. Not fully re-traced."
+    },
+    {
+      "id": "ios-dlca-setinput",
+      "binary": "ios27.2-dsc/DesignLibrary",
+      "symbol": "-[DLCAFilter setInput:forInput:]",
+      "address": "0x18c0fc068",
+      "status": "CONFIRMED-ADDRESS",
+      "confirmed_by": "ipsw dyld disass (this pass): guard + prologue present",
+      "note": "Jump table at 0x18c0fc44c maps IDs 1-70 to constant-string keys; see DLCA-FILTER-INPUTS.txt."
+    },
+    {
+      "id": "ios-air-background-blur",
+      "binary": "ios-metallib/glass_background_sdf_all_lpf.ll",
+      "symbol": "glass_background_base",
+      "address": "AIR block 299-378",
+      "status": "PARTIAL",
+      "confirmed_by": "LLVM IR transcription",
+      "formula": "t=saturate(-d*inv_h); shift=amount*(1-saturate(sqrt(t*(2-t)))); s=d+shift; r0..r2 saturate spans; radius=blur_radius*(a0-a1*r0-a2*r1-a3*r2); pos=orig+shift*n; lod=max(0,log2(radius<2?1+radius/2:radius)); color=sample_level(backdrop,pos,lod)",
+      "note": "One compiled variant. Not proven to be the active clock variant. Aberration branch differs."
+    },
+    {
+      "id": "ios-air-highlight",
+      "binary": "ios-metallib/glass_background_sdf_all_lpf.ll",
+      "symbol": "glass_background_base",
+      "address": "AIR %28-%106",
+      "status": "PARTIAL",
+      "confirmed_by": "LLVM IR transcription",
+      "formula": "band = falloff*saturate((signed+h)/w+0.5)*saturate(inward/w+0.5); aligned=dot(dir,n); q0=band*saturate((aligned-s)/(1-s)); q1=band*saturate((-aligned-s)/(1-s)); result=q0/max(1+a*(1-q0),eps)+q1/max(1+a*(1-q1),eps)",
+      "note": "One internal factor, not the complete lighting pass. stroke_mode branch differs."
+    },
+    {
+      "id": "ios-text-legacy-constants",
+      "binary": "ios27.2-dsc/DesignLibrary",
+      "symbol": "TextRegularLegacyFrostedSpec constructor",
+      "address": "0x18c107c94",
+      "status": "PARTIAL",
+      "confirmed_by": "previous disassembly, recipe-legacy.asm",
+      "values": {
+        "blur_radius": 3.0,
+        "blur_opacities": [
+          0.5,
+          1.0,
+          0.5,
+          1.0
+        ],
+        "refraction_amount_pair": [
+          -20,
+          -50
+        ],
+        "refraction_height_pair": [
+          0,
+          6
+        ]
+      },
+      "note": "Source-level recipe constants; GPU uniform conversion not established."
+    },
+    {
+      "id": "ios-text-clear-constants",
+      "binary": "ios27.2-dsc/DesignLibrary",
+      "symbol": "TextRegularClearSpec constructor",
+      "address": "0x18c104e38",
+      "status": "PARTIAL",
+      "confirmed_by": "previous disassembly, recipe-clear-body.asm",
+      "values": {
+        "blur_radius": 1.0,
+        "blur_opacities": [
+          0.0,
+          0.5,
+          0.5,
+          1.0
+        ],
+        "refraction_amount_pair": [
+          -20,
+          -80
+        ],
+        "refraction_height_pair": [
+          0,
+          6
+        ],
+        "highlight_after": "50.0 or 80.0 by runtime predicate"
+      },
+      "note": "Runtime predicate unidentified."
+    },
+    {
+      "id": "ios-text-tv-constants",
+      "binary": "ios27.2-dsc/DesignLibrary",
+      "symbol": "TVPortraitClockTextSpec witness",
+      "address": "0x18c299090 -> 0x18c29b4a8",
+      "status": "PARTIAL",
+      "confirmed_by": "previous disassembly, tv-body.asm",
+      "values": {
+        "blur_radius": 10.0,
+        "blur_opacities": [
+          1.0,
+          0.6,
+          0.0,
+          0.0
+        ],
+        "refraction_amount_pair": [
+          -20,
+          -80
+        ],
+        "refraction_height_pair": [
+          0,
+          8.5
+        ]
+      },
+      "note": "tvOS-named recipe. Must not be used as iOS lock-screen evidence."
+    },
+    {
+      "id": "ios-text-home-constants",
+      "binary": "ios27.2-dsc/DesignLibrary",
+      "symbol": "HomeFaceFlowBaseSpec witness",
+      "address": "0x18c29936c -> 0x18c29af34",
+      "status": "PARTIAL",
+      "confirmed_by": "previous disassembly, home-body.asm",
+      "values": {
+        "blur_radius": "72.0 or 0.0 by ParametersContext.flags bit 2",
+        "blur_opacities": [
+          1.0,
+          0.25,
+          1.0,
+          1.0
+        ]
+      },
+      "note": "Flag bit meaning and activation unverified."
+    },
+    {
+      "id": "ios-text-aod-constants",
+      "binary": "ios27.2-dsc/DesignLibrary",
+      "symbol": "TextRegularAODSpec Schema witness",
+      "address": "0x18c29901c -> 0x18c29aae8",
+      "conformance": "0x18c2f7030",
+      "witness_table": "0x1ef27ee60",
+      "status": "PARTIAL",
+      "confirmed_by": "ipsw dyld disass (this pass)",
+      "values": {
+        "blur_radius": 16.0,
+        "blur_opacities": [
+          1.0,
+          0.5,
+          0.5,
+          1.0
+        ],
+        "blur_distances": [
+          "tag 1 payload 0.5",
+          "tag 0 payload -1.0",
+          "tag 0 payload 0",
+          "tag 0 payload 0"
+        ],
+        "refraction_maps": "both zero",
+        "highlights_key": {
+          "opacity": 0.0,
+          "height_map": [
+            0.0,
+            1.0
+          ],
+          "spread_map": [
+            -10.0,
+            60.0
+          ]
+        },
+        "ring_shadow": [
+          0.0,
+          0.0,
+          1.0,
+          0.0,
+          1.0
+        ],
+        "dark_specular": [
+          0.0,
+          0.0,
+          0.0,
+          0.0,
+          1.0,
+          0.0,
+          0.0
+        ]
+      },
+      "note": "A second constructor at 0x18c29ad60 writes 100.0/-80.0/9.0/1.5/2.0; its conformance is not established. One typealias wraps AOD in ConditionalModifiedSchema with TintedFaceEffectsOverride."
+    },
+    {
+      "id": "ios-control-clear-constants",
+      "binary": "ios27.2-dsc/DesignLibrary",
+      "symbol": "ControlClearSpec Schema witness",
+      "address": "0x18c26f8a0 -> 0x18c2700b4",
+      "conformance": "0x18c2f2d00",
+      "witness_table": "0x1ef27f4c0",
+      "status": "PARTIAL",
+      "confirmed_by": "ipsw dyld disass (this pass)",
+      "constants": {
+        "0x00": 0.25,
+        "0x58": 8.0,
+        "0xa8": 0.0078125,
+        "0x140": [
+          0.8,
+          -10.0
+        ],
+        "0x1b0": 20.0,
+        "0x248": 0.35,
+        "0x250": 120.0,
+        "0x258": 0.0078125,
+        "0x2a0": 1.0,
+        "0x2a4": "0.2 dark / 0.5 light",
+        "0x2a8": "0.6 dark / 1.0299 light",
+        "0x2ac": 1.0,
+        "0x260": 1.0,
+        "0x2ec": [
+          1.0,
+          1.0
+        ]
+      },
+      "branches": [
+        "V2Condition 0x18c0db8c8",
+        "Environment.colorScheme via field index 2",
+        "ParametersContext.flags bit 3"
+      ],
+      "note": "Field names recovered from the Spec metadata, see ios-spec-layout and GLASS-SPEC-LAYOUT.md."
+    },
+    {
+      "id": "ios-spec-layout",
+      "binary": "ios27.2-dsc/DesignLibrary",
+      "symbol": "Spec",
+      "field_descriptor": "0x18c32ea48",
+      "nominal_descriptor": "0x18c305f64",
+      "metadata": "0x1e2e48de8",
+      "value_witness_table": "0x1e2e48d80",
+      "status": "CONFIRMED",
+      "confirmed_by": "fieldmd descriptor + Swift struct metadata field-offset vector (this pass)",
+      "fields": [
+        [
+          "backdropScale",
+          "0x000"
+        ],
+        [
+          "shadow",
+          "0x010"
+        ],
+        [
+          "blur",
+          "0x130"
+        ],
+        [
+          "refraction",
+          "0x1a0"
+        ],
+        [
+          "edgeBleed",
+          "0x208"
+        ],
+        [
+          "faceEffect",
+          "0x2a0"
+        ],
+        [
+          "highlights",
+          "0x2f8"
+        ],
+        [
+          "blurFill",
+          "0x48c"
+        ],
+        [
+          "ringShadow",
+          "0x4a0"
+        ],
+        [
+          "darkSpecular",
+          "0x4c8"
+        ],
+        [
+          "intelligence",
+          "0x4f8"
+        ],
+        [
+          "backgroundAberrationLensing",
+          "0x5c0"
+        ],
+        [
+          "backdropLensing",
+          "0x608"
+        ],
+        [
+          "contentLensing",
+          "0x650"
+        ],
+        [
+          "controlDisplacement",
+          "0x680"
+        ],
+        [
+          "adaptivity",
+          "0x690"
+        ],
+        [
+          "sdrAdjustment",
+          "0x6e0"
+        ]
+      ],
+      "named_offsets": {
+        "0x058": "shadow.shadowRadius",
+        "0x140": "blur.opacities[3]",
+        "0x144": "blur.distances[0]",
+        "0x1b0": "refraction.innerHeightRange upper Double",
+        "0x248": "edgeBleed.normalizedBlurRadius",
+        "0x250": "edgeBleed.maxBlurRadius",
+        "0x2a4": "faceEffect.ycc.black (name INFERENCE)",
+        "0x2a8": "faceEffect.ycc.white (name INFERENCE)"
+      },
+      "nested": {
+        "shadow": "0x18c32eb58 metadata 0x1e2e49070: normalizedHeight 0x00, normalizedAmount 0x08, blurRadius 0x10, opacity 0x18, shadowRadius 0x48, offset 0x88, ycc 0x98, vibrancyContibution 0xe0",
+        "blur": "0x18c32ebc8 metadata 0x1e2e49108: opacity 0x00, opacities 0x04, distances 0x14, blurRadius 0x38, outerRefractionBlurRadius 0x64",
+        "refraction": "0x18c32ec14 metadata 0x1e2e49568: normalizedInnerHeight 0x00, innerHeightRange 0x08, normalizedInnerAmount 0x18, innerAmountRange 0x20, normalizedOuterHeight 0x30, outerHeightRange 0x38, normalizedOuterAmount 0x48, outerAmountRange 0x50, outerOpacity 0x60",
+        "edgeBleed": "0x18c32ec90 metadata 0x1e2e48eb8: opacity 0x00, normalizedHeight 0x30, normalizedAmount 0x38, normalizedBlurRadius 0x40, maxBlurRadius 0x48, ycc 0x50, useDarkenBlending 0x95"
+      },
+      "note": "0x18c0faf40 loads this metadata and calls VWT slot [1]; it is an outlined destroy, not a Parameters builder. The 0x0078125 doubles at Spec+0xa8/+0x258 are the float pair (0.0, 1.0)."
+    },
+    {
+      "id": "ios-parameters-to-filter-builder",
+      "binary": "ios27.2-dsc/DesignLibrary",
+      "symbol": "0x258 struct -> DLCAFilter input builder",
+      "address": "0x18c0f4e68..0x18c0f5d2c, called from 0x18c0f4dc0",
+      "status": "CONFIRMED",
+      "confirmed_by": "ipsw dyld disass (this pass), parameters-to-filter.asm",
+      "setter": "0x18c0fc068 -[DLCAFilter setInput:forInput:]",
+      "parameters_size": "0x258 bytes, copied at 0x18c0f4da8; this struct is not Parameters (0x858) - see GLASS-PARAMETERS-TO-FILTER.md §1",
+      "inputs_set": 71,
+      "mapping": {
+        "0x08": "50 inputShadowOffset",
+        "0x18": "42 inputShadowAmount",
+        "0x20": "49 inputShadowHeight",
+        "0x28": "48 inputShadowDistanceOffset",
+        "0x30": "43 inputShadowBlurRadius",
+        "0x38": "52 inputShadowRadius",
+        "0x40": "44 shadowColorMatrixBlack",
+        "0x44": "47 shadowColorMatrixWhite",
+        "0x48": "46 shadowColorMatrixSaturation",
+        "0x4c": "45 shadowColorMatrixFillColor",
+        "0x88": "51 shadowOpacity",
+        "0x90": "53 shadowVibrancyContribution",
+        "0x98": "19 inputBlurRadius, x0.5",
+        "0x9c-0xa8": "11-14 inputBlurDistance0..3",
+        "0xac-0xb8": "15-18 inputBlurOpacity0..3, x[0xbc]",
+        "0xc0": "30 innerRefractionHeight",
+        "0xc8": "29 innerRefractionAmount",
+        "0xd0": "33 outerRefractionHeight",
+        "0xd8": "32 outerRefractionAmount",
+        "0xe0": "34 refractionDistance0",
+        "0xe8": "35 refractionDistance1",
+        "0xf0": "36 refractionOpacity",
+        "0xf4": "28 faceOpacity",
+        "0xf8": "22 faceColorMatrixBlack",
+        "0xfc": "27 faceColorMatrixWhite",
+        "0x100": "26 faceColorMatrixSaturation",
+        "0x140": "24 faceColorMatrixMaxLuma",
+        "0x144": "25 faceColorMatrixMaxLumaSDR",
+        "0x148": "0 inputBleedAmount (default branch of the one-based key table; CONFIRMED)",
+        "0x150": "9 inputBleedHeight",
+        "0x158": "1 inputBleedBlurRadius",
+        "0x160": "10 inputBleedOpacity"
+      },
+      "note": "Input 54 is built by 0x1900ed970 from an entry argument, not from a Parameters offset. Face fill colour (input 23) is assembled from stack words, PARTIAL. Id 0 resolves to inputBleedAmount via the dispatcher default (0x18c0fc408, 0x1e2e58d78); 0x148 row is CONFIRMED by dataflow (0x18c0f4ff0 -> 0x18c0f4ff4 -> 0x18c0f55f8 -> 0x18c0f5610).",
+      "key_table": {
+        "dispatch": "0x18c0fc068 -[DLCAFilter setInput:forInput:]: sub w2,w2,#1 @0x18c0fc088; cmp w16,#0x45 @0x18c0fc08c; b.hi 0x18c0fc408 @0x18c0fc090; csel @0x18c0fc098; ldrsw from table 0x18c0fc44c @0x18c0fc0a4; br",
+        "ids": "1..70 (one-based), 70-entry table at 0x18c0fc44c, base 0x18c0fc0a8",
+        "id0": "default block 0x18c0fc408 loads key object 0x1e2e58d78 = CFString 'inputBleedAmount' (len 16, flags 0x7c8, ASCII at 0x18c2fd07d); absent from the table; out-of-range ids share it",
+        "verified_names": "id 1 inputBleedBlurRadius, id 19 inputBlurRadius, id 24/25 face maxLuma/SDR, id 70 inputBlurFillNormalOpacity"
+      }
+    },
+    {
+      "id": "ios-faf40-trampoline",
+      "binary": "ios27.2-dsc/DesignLibrary",
+      "symbol": "0x18c0faf40",
+      "address": "0x18c0faf40..0x18c0faf88",
+      "status": "CONFIRMED",
+      "confirmed_by": "ipsw dyld disass (this pass)",
+      "behaviour": "loads witness table 0x1e2e48d80 entry[1] = 0x181c7b8bc via signed pointer 0x1e2e48de0, calls it with x0, returns x0",
+      "note": "Not a Parameters builder. The called witness semantics are UNKNOWN."
+    },
+    {
+      "id": "ios-control-parameters-modifier",
+      "binary": "ios27.2-dsc/DesignLibrary",
+      "symbol": "ControlParametersModifier Schema witness",
+      "address": "0x18c26f8a4 -> 0x18c274234",
+      "conformance": "0x18c2f2d78",
+      "witness_table": "0x1ef27da70",
+      "status": "PARTIAL",
+      "confirmed_by": "ipsw dyld disass (this pass)",
+      "signature": "Spec* x0, ParametersContext* x1",
+      "constants_observed": [
+        1.0,
+        0.5,
+        0.7,
+        0.4,
+        1.25
+      ],
+      "note": "Field-by-field mapping and its ordering relative to ControlClearSpec are UNKNOWN."
+    },
+    {
+      "id": "ios-v2-defaults",
+      "binary": "ios27.2-dsc/DesignLibrary",
+      "symbol": "V2TextDefaults schema witness",
+      "address": "0x18c106e38",
+      "status": "PARTIAL",
+      "confirmed_by": "previous disassembly, recipe-v2.asm",
+      "values": {
+        "ring_shadow": {
+          "verticalOffset": 8.0,
+          "strokeWidth": 4.0,
+          "blurRadius": 5.0,
+          "opacity": 0.0,
+          "maskAmount": 0.0
+        },
+        "dark_specular": {
+          "height": 1.0,
+          "angle": "pi/2",
+          "spread": "pi/2",
+          "spreadSDR": "2pi/3",
+          "amount": 0.5,
+          "colorBias": -0.2
+        },
+        "effectOffset": "x<0.5 ? -2*x : -x"
+      },
+      "note": "V2 activation predicate not resolved."
+    },
+    {
+      "id": "ios-v2-condition",
+      "binary": "ios27.2-dsc/DesignLibrary",
+      "symbol": "V2Condition",
+      "address": "0x18c105be4 -> 0x18c0db8c8",
+      "status": "INFERENCE",
+      "confirmed_by": "previous tracing, v2-condition-body.asm",
+      "note": "Reads ParametersContext.base/subvariant and Environment.features. Exact enum meanings not established."
+    },
+    {
+      "id": "ios-refraction-map-eval",
+      "binary": "ios27.2-dsc/DesignLibrary",
+      "symbol": "LinearMap1D evaluator",
+      "address": "0x18c263234",
+      "status": "PARTIAL",
+      "confirmed_by": "previous disassembly",
+      "formula": "innerHeight = max(a*height.weight.slope+height.weight.intercept, b*height.height.slope+height.height.intercept); innerAmount = min(a*amount.weight.slope+amount.weight.intercept, b*amount.height.slope+amount.height.intercept)",
+      "note": "Inputs a,b = text weight and (curved) height. Special packed-subvariant branch differs."
+    },
+    {
+      "id": "ios-blur-distance-resolve",
+      "binary": "ios27.2-dsc/DesignLibrary",
+      "symbol": "tagged Blur.Distance resolver",
+      "address": "0x18c0fae64",
+      "status": "PARTIAL",
+      "confirmed_by": "previous disassembly",
+      "tags": {
+        "0": "fixed (value)",
+        "1": "-value*minimumDistance, fallback 48.0",
+        "2": "value*minimumDistanceOfLargestArea, fallback minimumDistance then 48.0"
+      },
+      "v2_ordering": "0x18c0f7bd4: scan following entries for first tag-0 smaller; else scan preceding from 0 for first tag-0 larger; first-match, not global min/max",
+      "note": "Tag-to-case assignment (fixed/inset/outset) is inference."
+    },
+    {
+      "id": "ios-controlcenter-modifier",
+      "binary": "ios27.2-dsc/DesignLibrary",
+      "symbol": "ControlCenterRecipe.IdiomModifier",
+      "address": "0x18c27733c -> 0x18c278400 -> 0x18c27805c",
+      "status": "PARTIAL",
+      "confirmed_by": "previous disassembly, interaction-27805c.asm",
+      "values": {
+        "rollover": {
+          "f2a4": 0.9,
+          "f2a8": [
+            1.3,
+            1.0
+          ]
+        },
+        "pressed": {
+          "f2a4": 0.74,
+          "f2a8": [
+            1.22,
+            1.06
+          ]
+        },
+        "neither": {
+          "f2a4": 0.1,
+          "f2a8": [
+            0.9,
+            1.3
+          ]
+        }
+      },
+      "note": "ControlCenter-specific. Must not be copied to generic controls."
+    },
+    {
+      "id": "ios-focusborder-modifier",
+      "binary": "ios27.2-dsc/DesignLibrary",
+      "symbol": "FocusBorderRecipe.Modifier",
+      "address": "0x18c27b4b8 -> 0x18c27b768",
+      "status": "PARTIAL",
+      "confirmed_by": "previous disassembly, interaction-27b768.asm",
+      "note": "Focus-border-specific. Selects 10/20, 15/30, ~0.15/0.30 by pressed. Destination fields unmapped."
+    },
+    {
+      "id": "ios-transition-settings",
+      "binary": "ios27.2-dsc/SwiftUICore",
+      "symbol": "GlassContainerTransitionPTSettings.defaultSettings",
+      "address": "0x188a9c0b8",
+      "status": "PARTIAL",
+      "confirmed_by": "previous tracing; not re-read in this pass",
+      "values": {
+        "spring": {
+          "duration": 0.5,
+          "bounce": 0.3
+        },
+        "delayFactor": 0.4,
+        "minDelay": 0.1,
+        "maxDelay": 0.2
+      },
+      "note": "Container transition fallback only; not proof for button hover/press."
+    },
+    {
+      "id": "ios-appearance-settings",
+      "binary": "ios27.2-dsc/SwiftUICore",
+      "symbol": "GlassContainerAppearancePTSettings.defaultSettings",
+      "address": "0x188a9c598",
+      "status": "PARTIAL",
+      "confirmed_by": "previous tracing; not re-read in this pass",
+      "values": {
+        "scale": 0.2,
+        "maxPointScale": [
+          16,
+          16
+        ],
+        "blurRadius": 10
+      },
+      "note": "Container appearance effect only."
+    },
+    {
+      "id": "ios-spring-init",
+      "binary": "ios27.2-dsc/SwiftUI",
+      "symbol": "SwiftUI.Spring.init(duration:bounce:)",
+      "address": "0x1884d5688",
+      "status": "PARTIAL",
+      "confirmed_by": "previous tracing, swiftui-spring-value.asm",
+      "formula": "z=1-bounce; omega=2*pi*sqrt(1-z*z)/duration; decay=2*pi*z/duration",
+      "note": "Value evaluator has oscillatory/critical/overdamped branches."
+    },
+    {
+      "id": "ios-interaction-state",
+      "binary": "ios27.2-dsc/SwiftUI",
+      "symbol": "Material._GlassVariant.interactionState",
+      "address": "0x18b7aa160",
+      "status": "PARTIAL",
+      "confirmed_by": "previous tracing",
+      "note": "Converts state and calls DesignLibrary setter 0x18c2045e8 (stores tag at config+0x30)."
+    },
+    {
+      "id": "windows-glass-gpu",
+      "binary": "ecosystem-publish/wallpaper/native/glass_gpu.c",
+      "status": "IMPLEMENTED-D3D11",
+      "note": "Correction: this is not a stub. It has runtime-compiled HLSL, a Uniforms cbuffer, a mip chain of a cropped region, per-glyph R32G32 mask upload, state save/restore, and a direct source-view path. Wired through video.c present_saver (glass_gpu_create line 960, glass_gpu_draw_frame line 939). Its blur semantics differ from the AIR formula.",
+      "verified_by": "source read + grep call sites (this pass)"
+    },
+    {
+      "id": "windows-glass-cpu",
+      "binary": "ecosystem-publish/glass/src/glass.c",
+      "status": "IMPLEMENTED-CPU",
+      "note": "Four styles, CPU frost + shape + renderer. Not the active saver path when GPU path exists."
+    },
+    {
+      "id": "windows-ios-metrics",
+      "binary": "ecosystem-publish/glass/src/glass_ios_metrics.c",
+      "status": "IMPLEMENTED-UNCONNECTED",
+      "note": "Refraction normal branch, blur distance resolver, blur parameters, Quartz alphas, background blur, spring value. Not called by renderer (grep: no external call site).",
+      "tests": "glass/tests/glass-ios-test.c (29 checks, all pass)"
+    },
+    {
+      "id": "dab40-not-converter",
+      "binary": "DesignLibrary",
+      "status": "CONFIRMED-ADDRESS",
+      "address": "0x18c0dab40",
+      "note": "Middle of sub_18c0d96f0 (entry 0x18c0d96f0). Builds a frame-local refraction/edge-bleed descriptor at sp+0xb30..sp+0xbc4 from Spec+0x1a0/0x1b0/0x1b8/0x1ac/0x250/0x1e4/0x234/0x23c plus constants inf/64/160/0.35/20/0x201. Destination base is sp, not the 0x258 struct consumed by the filter builder."
+    },
+    {
+      "id": "d96f0-is-spec-mutator",
+      "binary": "DesignLibrary",
+      "status": "CONFIRMED",
+      "address": "0x18c0d96f0",
+      "note": "Called from the Schema modifier 0x18c11aba4 at 0x18c11abc0 with x0=Spec*, x1=ParametersContext*. Not a producer of the 0x258 struct."
+    },
+    {
+      "id": "params-at-class-0x20",
+      "binary": "DesignLibrary",
+      "status": "CONFIRMED-ADDRESS",
+      "address": "0x18c0f4d44",
+      "note": "memcpy(sp+8, self+0x20, 0x258) at 0x18c0f4da8; at 0x18c0f4dac x20 is set to sp+8, so at the builder call 0x18c0f4dc0 x20 holds the copy and the holder is no longer in a register (read it at entry 0x18c0f4d44). Builder args: x0=[self+0x278], x1=self+((w8+0x280)&~w8) with w8 an alignment-mask byte at [metadata_of_[self+0x10],#0x50], x2=[self+0x10], x3=[self+0x18]. The 0x258 struct at self+0x20 is not Parameters."
+    },
+    {
+      "id": "params-accumulator-no-single-converter",
+      "binary": "DesignLibrary",
+      "status": "PARTIAL",
+      "note": "No single Spec->0x258 function. 0x18c0fda2c (420 instrs) takes x0=Spec* and x1=<unknown struct>, only LOADS x1 (16x16B block at +0x08..+0x108, scalars at +0xe0/+0xf0, +0x1c8..+0x250) and writes a stack copy incl. +0x140/+0x144; it has no store to x1, so the earlier read-modify-write description is wrong. The 0x10-byte stride does not match the builder field map, so x1 is not the 0x258 value and not proven to be Parameters. 0x18c1d4d68 returns a 0x258 by sret; 0x18c0f66a8 boxes an existing 0x258 value into a class."
+    },
+    {
+      "id": "params-method-f5d98",
+      "binary": "DesignLibrary",
+      "status": "PARTIAL",
+      "address": "0x18c0f5d98",
+      "note": "Method whose swiftself is a 0x258-shaped value. Reads +0x08..+0x160, calls the clamp helper 0x18c0f4c74 at 0x18c0f5e70/0x18c0f6138/0x18c0f6440 and 0x18c1247e0 x4; it never calls setInput (0x18c0fc068) nor the builder (0x18c0f4e68/0x18c0f4d44), so it does not feed the filter. Offset mismatch with the builder (+0x28/+0x38/+0x148 vs +0x30/+0x140) is still unexplained: either two 0x258-shaped types or a different self."
+    },
+    {
+      "id": "clear-blur-radius-zeroed",
+      "binary": "DesignLibrary",
+      "status": "CONFIRMED-ADDRESS",
+      "address": "0x18c2708bc",
+      "note": "ControlClearSpec zeroes Spec.blur.blurRadius (0x168..0x188) and blur.outerRefractionBlurRadius (0x194); writes opacities[3]=0.8 and distances[0]=-10 at 0x140 (0x18c27089c). Therefore Params+0x98 cannot be sourced from Spec+0x168 for this recipe; source UNKNOWN."
+    },
+    {
+      "id": "clear-face-max-luma",
+      "binary": "DesignLibrary",
+      "status": "CONFIRMED-ADDRESS",
+      "address": "0x18c270998",
+      "note": "ControlClearSpec stores two floats 1.0/1.0 at Spec+0x2ec/0x2f0 (faceEffect.maxLuminance/maxLuminanceSDR); mov x10,#0x3f8000003f800000 at 0x18c27099c, str at 0x18c2709a0. Transfer into Params+0x140/+0x144 is PARTIAL (candidates 0x18c0f1298, 0x18c0f3f5c, 0x18c0dd9c4)."
+    },
+    {
+      "id": "params-writer-scan",
+      "binary": "DesignLibrary",
+      "status": "CONFIRMED-ADDRESS",
+      "note": "param-writers.py enumerates every str/stur/stp hitting +0x98 and +0x140 in __text (see GLASS-SPEC-TO-PARAMS.md §4). Base register is not resolved by the scan; +0xb8/+0x160 variants cover a class-relative Parameters."
+    },
+    {
+      "id": "ios-dlca-input-id0-inputbleedamount",
+      "binary": "ios27.2-dsc/DesignLibrary",
+      "symbol": "DLCAFilter input id 0 -> inputBleedAmount",
+      "address": "0x18c0fc06c..0x18c0fc0b0 (dispatch), 0x18c0fc408 (default), 0x1e2e58d78 (CFString), 0x18c2fd07d (bytes)",
+      "status": "CONFIRMED-ADDRESS",
+      "confirmed_by": "ipsw dyld disass + CFString decode of the key table this pass",
+      "behaviour": "The 70-entry key table is one-based: id-1 is the index. Id 0 and ids >70 take b.hi to 0x18c0fc408, which loads CFString 'inputBleedAmount' (16 ASCII chars, flags 0x7c8) and calls the same tail 0x18c0fc410. inputBleedAmount does not occur anywhere in the table.",
+      "note": "Consequence: Parameters+0x148 is set with id 0 (0x18c0f560c/0x18c0f5610) and reaches the filter as inputBleedAmount. Uniform consumption in the metallib is not traced (no metallib decode on this host)."
+    },
+    {
+      "id": "ios-params-holder-ctor",
+      "binary": "ios27.2-dsc/DesignLibrary",
+      "symbol": "0x258 params holder constructor",
+      "address": "0x18c0f66a8..",
+      "status": "CONFIRMED-ADDRESS",
+      "confirmed_by": "ipsw dyld disass this pass",
+      "behaviour": "swiftself x20 -> x24 = the 0x258 value. Allocates an object (bl 0x1900ccb00 at 0x18c0f67bc), stores +0x10/+0x18 (stp at 0x18c0f67c4), memcpy(x0+0x20, x24, 0x258) at 0x18c0f67cc-0x18c0f67d4, stores +0x278 (0x18c0f67d8), then fills the tail array from x0+x28. This is the class read by 0x18c0f4d44.",
+      "callers": "tail B at 0x18c0fb294 (outlined thunk)"
+    },
+    {
+      "id": "ios-params-sret-builder",
+      "binary": "ios27.2-dsc/DesignLibrary",
+      "symbol": "sret builder returning a 0x258 value",
+      "address": "0x18c1d4d68",
+      "status": "CONFIRMED-ADDRESS",
+      "confirmed_by": "ipsw dyld disass this pass",
+      "behaviour": "x8 = sret (mov x19,x8 at 0x18c1d4db0). Builds a 0x258-byte value; writes +0x180..+0x248 (0x18c1d5b28-0x18c1d5b6c) and a byte at +0x20. Writes only the +0x180..+0x248 window directly.",
+      "callers": "only 0x18c1d4704 inside 0x18c1d409c, which copies the result three times (0x18c1d4718 to +0x5f8, 0x18c1d4740 into a class field via metadata offset, 0x18c1d4750 to +0x850)",
+      "spec_reads": "none found in 1500 instructions; takes a class object in x0 (ldrsw x8,[x0,#0x34] field-offset protocol) and two opaque args"
+    },
+    {
+      "id": "ios-text-parameters-converter",
+      "binary": "ios27.2-dsc/DesignLibrary",
+      "symbol": "Text converter -> Parameters (0x858)",
+      "address": "0x18c105c0c",
+      "status": "CONFIRMED-ADDRESS",
+      "confirmed_by": "ipsw dyld disass this pass",
+      "behaviour": "sret in x8 (x19), args x0/x1/x2, swiftself x20. Writes sret offsets +0x18..+0x858 (0x18c106110 onwards; add x8,x19,#0x168 at 0x18c106188, #0x1e8 at 0x18c1061ac, #0x3a8, #0x408, #0x510, #0x670, #0x858). That is the Parameters layout, not the 0x258 filter struct.",
+      "callers": "0x18c108f80 (sret x8 = x19+0x908), 0x18c1090d4, 0x18c1092ac, 0x18c25b660",
+      "does_not_use": "0x18c0f4e68, 0x18c0f4d44, 0x18c0f5d98 are absent from its call list, so text does NOT go through the shared 0x258 builder in this function",
+      "open": "the later Parameters(0x858) -> 0x258 step is UNKNOWN"
+    },
+    {
+      "id": "ios-clamp-shaper-f4c74",
+      "binary": "ios27.2-dsc/DesignLibrary",
+      "symbol": "clamp + shaping helper",
+      "address": "0x18c0f4c74",
+      "status": "CONFIRMED-ADDRESS",
+      "confirmed_by": "ipsw dyld disass + constant decode this pass",
+      "behaviour": "s0 -> double; if >= 0.505: min(x,1.0) path (0x18c0f4d04); if <= 0.005: returns 0 there; else d=(x-0.005), max(0), *2, call 0x1900cc3c0, *0.3 (0x3fd3333333333333), +1.8 (0x3ffa666666666666), max(0). Constants: 0.505/-0.505 at 0x18c2ea620/0x18c2ea628, 0.005/-0.005 at 0x18c2ea638/0x18c2ea640.",
+      "callers": "0x18c0efb24, and inside 0x18c0f5d98 at 0x18c0f5e70/0x18c0f6138/0x18c0f6440"
+    },
+    {
+      "id": "ios-d96f0-no-0258",
+      "binary": "ios27.2-dsc/DesignLibrary",
+      "symbol": "owner of 0x18c0dab40 has no 0x258 result",
+      "address": "0x18c0d96f0",
+      "status": "CONFIRMED",
+      "confirmed_by": "ipsw dyld disass + call scan this pass",
+      "behaviour": "Two memcpy calls only, both 0x11a bytes (0x18c0da610: sp+0x1a30 <- sp+0x1760; 0x18c0daaa0 into sp+0x970). The 0x258 occurrences in its listing are frame float slots [x19,#0x258]. It never calls 0x18c0f4e68/0x18c0f4d44/0x18c0f66a8/0x18c0f5d98.",
+      "callers": "BL 0x18c11abc0; tail B 0x18c0faf3c",
+      "status_note": "no overlap with the 0x258 result"
+    },
+    {
+      "id": "ios-no-chained-fixups",
+      "binary": "ios27.2-dsc/DesignLibrary",
+      "symbol": "load commands of the extracted image",
+      "address": "0x18c0bc000",
+      "status": "CONFIRMED",
+      "confirmed_by": "LC parsing of extracted/DesignLibrary this pass",
+      "behaviour": "Only SEGMENT_64 x7, SYMTAB, UUID, FUNCTION_STARTS. No LC_DYLD_CHAINED_FIXUPS and no __swift5_type_metadata section; __swift5_types/__swift5_typeref/__swift5_fieldmd exist. Class metadata therefore cannot be decoded or relocated from this file.",
+      "status_note": "negative: chained-fixup decoding is impossible on this image, not merely unfinished"
+    },
+    {
+      "id": "ios-holder-class-not-declared",
+      "binary": "ios27.2-dsc/DesignLibrary",
+      "symbol": "class holding Parameters at +0x20 (fields +0x10,+0x18,+0x20,+0x278, array at +0x280)",
+      "address": "unknown",
+      "status": "CONFIRMED",
+      "confirmed_by": "__objc_classlist enumeration + __swift5_types enumeration + data scan this pass",
+      "behaviour": "All 24 ObjC classes were named from subcache strings; max instanceSize 0x198 (ScrollPocket); none has fields at [0x10,0x18,0x20,0x278]. Of 822 types in __swift5_types exactly one class has 4 fields (SegmentedControlDragTrackingInfo, fov 0xa, fields _point/_initialPressedSegmentIndex/_drag/_$observationRegistrar). u32 0x278 occurs zero times in __DATA*/__AUTH*, and no data word points to _Recipe descriptor 0x18c305ca0.",
+      "status_note": "negative: the holder type is not declared in this image; only runtime metadata or another image can name it"
+    },
+    {
+      "id": "ios-parameters-struct-fields",
+      "binary": "ios27.2-dsc/DesignLibrary",
+      "symbol": "Parameters (struct) field names",
+      "address": "0x18c3056a4",
+      "status": "CONFIRMED-ADDRESS",
+      "confirmed_by": "__swift5_types relative descriptor + FieldDescriptor decode this pass",
+      "behaviour": "Struct with numFields=27 (read at descriptor+0x14; struct layout differs from class: numFields +0x14, fov +0x18) and fieldOffsetVectorOffset=2 words. Fields: backdropScale, updateRate, platterOpacity, contentOpacity, _shadow, _blur, _refraction, _faceEffects, _edgeBleed, _tinting, _highlights, _blurFill, _ringShadow, _darkSpecular, _intelligence, _backgroundAberrationLensing, _sdrAdjustment, _contentLensing, _backdropLensing, _controlContentLensing, _controlDisplacement, _contrastEdge, _innerGlow, _radiosity, _siriWave, _dimensionalityHighlights, _contourGradient.",
+      "status_note": "field names confirmed; field offsets absent (metadata not in image). The 0x258 struct is NOT Parameters: its shadow block is at +0x08 and its blur radius at +0x98, versus +0x18/+0xac in Parameters (GLASS-PARAMETERS-TO-FILTER.md §1); its own name is UNKNOWN"
+    },
+    {
+      "id": "ios-recipe-type-fields",
+      "binary": "ios27.2-dsc/DesignLibrary",
+      "symbol": "_Recipe / _TextRecipeImpl / ResolvedRecipe / ParametersContext field lists",
+      "address": "0x18c305ca0",
+      "status": "CONFIRMED-ADDRESS",
+      "confirmed_by": "descriptor + FieldDescriptor decode over __swift5_types this pass",
+      "behaviour": "_Recipe (class, 0x18c305ca0) and _TextRecipeImpl (class, 0x18c305d38) both declare spec, parameters. ResolvedRecipe (struct, 0x18c30998c) declares parameters, layers, flags, colorScheme, optimizationLevel, contentEffect. ParametersContext (struct, 0x18c305660) declares environment, flags, options, base, subvariant, layers, frost, contentEffect, interaction, siriWaveOptions, mixValues. Second Parameters (struct, 0x18c309740) has blurRadius, darkeningAlpha, lighteningAlpha.",
+      "status_note": "Explains the recipe pipeline shape; does not by itself identify the 4-field holder class"
+    }
+  ],
+  "unknowns": [
+    "Active recipe selected for the iOS lock-screen clock",
+    "Actual runtime uniform values passed to the clock shader",
+    "Full composition order of face/edge/shadow/highlight in AIR",
+    "V2Condition enum and feature-flag meanings",
+    "macOS-specific recipe differences (not traced in this pass)",
+    "EDR/HDR conversion path and max headroom use",
+    "Zero-copy vs copy path per surface",
+    "Interaction animation durations and spring bindings for generic controls",
+    "Morph geometry of GlassContainerMorphTargetRendererEffect",
+    "Nominal type of Spec.faceEffect (its field type reference is indirect and was not decoded)",
+    "Spec -> 0x258-byte filter struct conversion by a single function (refuted: the struct is an accumulator at a class +0x20, mutated by f(Spec*,0x258*) modifiers; which modifier runs for ControlClear is still UNKNOWN)",
+    "Spec -> Parameters -> DLCAFilter input key conversion for controls and text",
+    "Which AOD conformance is active: plain, Tinted wrapper, or 0x18c29ad60",
+    "Name of the class whose +0x20 holds the 0x258 struct (fields +0x10/+0x18/+0x278, array at +0x280): the type is not declared in the DesignLibrary image; only runtime metadata (see GLASS-RUNTIME-CAPTURE.md) or another image can name it"
+  ]
+}

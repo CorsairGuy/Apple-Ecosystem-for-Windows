@@ -1,5 +1,5 @@
 [workspace]
-members = ["wallpaper", "app", "airplay"]
+members = ["wallpaper", "app", "airplay", "glass-layer"]
 # The vendored glass engine is its own workspace: it keeps upstream's layout,
 # versions and licence fields exactly as released.
 exclude = [

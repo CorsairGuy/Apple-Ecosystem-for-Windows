@@ -1,0 +1,12 @@
+[package]
+name = "glass-layer"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+name = "rust_glass_layer"
+crate-type = ["cdylib"]
+
+[dependencies]
+rust-glass = { path = "../vendor/rust-glass/crates/rust-glass" }
