@@ -15,6 +15,36 @@ use std::time::{Duration, Instant};
 use wallpaper_core::control::ControlCommand;
 use wallpaper_core::engine::{Command, Engine, EngineConfig, Event, HostState, Layer, SAVER_EASE_MS};
 
+/// Registers the bundled faces the clock is set in: Clock Digits, the
+/// hand-drawn face the digits have always been drawn with, and Inter for the
+/// date. The digits are glass glyphs built from a distance field of that face,
+/// so it has to be the font GDI finds before the face is first laid out.
+fn load_clock_font() {
+    static FONTS: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+    FONTS.get_or_init(|| {
+        static DIGITS: &[u8] = include_bytes!("../assets/ClockDigits.ttf");
+        static DATE: &[u8] = include_bytes!("../assets/Inter.ttf");
+        let mut count = 0u32;
+        let digits = unsafe {
+            windows::Win32::Graphics::Gdi::AddFontMemResourceEx(
+                DIGITS.as_ptr().cast(),
+                DIGITS.len() as u32,
+                None,
+                &mut count,
+            )
+        };
+        let date = unsafe {
+            windows::Win32::Graphics::Gdi::AddFontMemResourceEx(
+                DATE.as_ptr().cast(),
+                DATE.len() as u32,
+                None,
+                &mut count,
+            )
+        };
+        (digits.0 as usize, date.0 as usize)
+    });
+}
+
 extern "C" {
     /// The clock face is an overlay of the video output: it is drawn into the
     /// saver's frame, on the decoder's device, over the picture it refracts.
@@ -25,6 +55,8 @@ extern "C" {
     /// glass shaders, and that work must not land on the frame that opens it.
     fn clock_warm(clock: isize, width: i32, height: i32);
     fn clock_draws(clock: isize) -> u64;
+    fn clock_set_probe(clock: isize, bgra: *const u8, width: i32, height: i32);
+    fn clock_video_gone(clock: isize);
     fn clock_destroy(clock: isize);
 }
 extern "C" {
@@ -525,6 +557,7 @@ impl Surface {
         } else {
             None
         };
+        load_clock_font();
         unsafe { overlay_clock_gpu_active(saver.0, 1); }
         let clock = unsafe {
             clock_create(video.as_ref().map_or(0, |video| video.raw() as isize))
@@ -719,6 +752,7 @@ impl Surface {
                 // The face is part of this frame, so the saver has to be
                 // marked as on screen before the frame is presented.
                 video.saver_enabled(true);
+                unsafe { clock_set_probe(self.clock, pixels, width, height) };
                 video.present_still(pixels, width, height)
             }
             None => false,
@@ -1883,7 +1917,10 @@ impl Host {
             surface.video = None;
             surface.still = None;
             surface.saver_still = None;
-            unsafe { clock_destroy(surface.clock); }
+            unsafe {
+                clock_video_gone(surface.clock);
+                clock_destroy(surface.clock);
+            }
             unsafe { overlay_destroy(surface.overlay.0); }
             desktop::destroy(surface.saver);
             desktop::destroy(surface.hwnd);
@@ -1951,7 +1988,10 @@ impl Host {
             surface.video = None;
             surface.still = None;
             surface.saver_still = None;
-            unsafe { clock_destroy(surface.clock); }
+            unsafe {
+                clock_video_gone(surface.clock);
+                clock_destroy(surface.clock);
+            }
             unsafe { overlay_destroy(surface.overlay.0); }
             desktop::destroy(surface.saver);
             desktop::destroy(surface.hwnd);

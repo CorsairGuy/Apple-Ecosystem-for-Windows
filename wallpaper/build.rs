@@ -28,9 +28,9 @@ fn main() {
     println!("cargo:rerun-if-changed=native/still.c");
     println!("cargo:rerun-if-changed=native/http.c");
     println!("cargo:rerun-if-changed=native/overlay.c");
-    println!("cargo:rerun-if-changed=native/clock_rust.c");
-    println!("cargo:rerun-if-changed=native/clock_engine.c");
-    println!("cargo:rerun-if-changed=native/clock_engine.h");
+    for file in ["clock.c", "clock.h", "glass_clock.c", "glass_clock.h", "glass_v2.c", "glass_v2.h"] {
+        println!("cargo:rerun-if-changed=native/{file}");
+    }
     println!("cargo:rerun-if-changed=../glass/include/glass.h");
     println!("cargo:rerun-if-changed=../glass/src/glass.c");
     println!("cargo:rerun-if-changed=../glass/src/glass_ios_metrics.c");
@@ -75,7 +75,7 @@ fn main() {
     let mut build = cc::Build::new();
     build
         .files(["native/video.c", "native/still.c", "native/http.c", "native/overlay.c",
-                "native/clock_rust.c", "native/clock_engine.c", "../glass/src/glass.c",
+                "native/clock.c", "native/glass_clock.c", "native/glass_v2.c", "../glass/src/glass.c",
                 "../glass/src/glass_ios_metrics.c", "../glass/src/glass_cpu.c", "../glass/src/glass_win32.c"])
         .include("native")
         .include("../glass/include")

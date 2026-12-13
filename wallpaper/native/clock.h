@@ -45,6 +45,8 @@ const char *clock_error(void *clock);
 /* Faces drawn since the clock was created: the count only grows while the
  * clock is shown and the saver is presenting frames. */
 unsigned long long clock_draws(void *clock);
+/* Clears the decoder reference after the decoder has stopped and been freed. */
+void clock_video_gone(void *clock);
 void clock_destroy(void *clock);
 
 #endif /* APPLE_CLOCK_H */

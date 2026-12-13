@@ -308,6 +308,13 @@ unsigned long long clock_draws(void *handle) {
   return clock ? clock->draws : 0;
 }
 
+/* The host stops and destroys the video pipeline before destroying its clock.
+ * The decoder no longer has callbacks, and its pointer must not be used. */
+void clock_video_gone(void *handle) {
+  Clock *clock = (Clock *)handle;
+  if (clock) clock->video = NULL;
+}
+
 void clock_destroy(void *handle) {
   Clock *clock = (Clock *)handle;
   if (!clock) return;

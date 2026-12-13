@@ -2,9 +2,8 @@
 
 ## Rust-glass integration
 
-The saver clock uses wallpaper's per-surface rust-glass renderer. It renders
-over the saver frame and is independent of the media child window. The
-transport controls and now-playing card use cached rust-glass materials from
+The saver keeps the existing D3D11 glyph renderer, Clock Digits and Inter.
+The transport controls and now-playing card use cached rust-glass materials from
 `rust_glass_layer.dll`; the native windows still composite them over their
 backdrops and handle media input. The transport plates are rendered on a worker
 and reused. They do not sample the live video when rust-glass renders them.
