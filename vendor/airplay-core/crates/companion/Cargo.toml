@@ -1,0 +1,21 @@
+[package]
+name = "companion"
+description = "Companion Link: пульт и клавиатура (OPACK, кадры, pair-verify)."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/CorsairGuy/AirPlay"
+publish = false
+
+[dependencies]
+crypto = { path = "../crypto" }
+pair = { path = "../pair" }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+rand = { version = "0.8" }
+thiserror = { version = "2" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "time", "signal", "sync"] }
+
+[dev-dependencies]
+hex = { version = "0.4" }
+

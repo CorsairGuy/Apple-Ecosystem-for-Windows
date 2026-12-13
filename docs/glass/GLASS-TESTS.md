@@ -36,17 +36,33 @@ Last run: 29 checks, all pass.
 four synthetic backgrounds (`glass-gpu-*.bmp`). It exercises the same shader the
 saver uses; it does not compare against iOS.
 
-## 3. CPU material (existing)
+## 3. CPU material
 
 `glass/tests/glass-test.c` covers the four presets, refraction moving the
-backdrop, premultiplied output, and the renderer cache.
+backdrop, premultiplied output, the renderer cache, the eight interaction
+states, the spring transition (bounds, delay in seconds, settlement) and the
+material blend. `glass.c` now calls `glass_ios_spring_value_underdamped`, so
+the metrics source has to be linked:
+
+```
+export PATH="/c/msys64/ucrt64/bin:$PATH"
+gcc -O2 -DGLASS_TEST_MAIN=1 -I glass/include -o /tmp/glass-test.exe \
+    glass/tests/glass-test.c glass/src/glass.c glass/src/glass_cpu.c \
+    glass/src/glass_ios_metrics.c -lm
+/tmp/glass-test.exe
+```
+
+Last run: 77 checks, all pass.
 
 ## 4. Not covered by this test set
 
 - No GPU-shader comparison against the AIR blur, because the shader uses a
   different blur model (`GLASS-IMPLEMENTATION-GAP.md` §2.1).
-- No EDR/SDR holding tone and no disabled/deeplyPressed values, because neither
-  is implemented or recovered.
+- No EDR/SDR holding tone.
+- No recovered disabled/deeplyPressed values: the states exist and are tested
+  for direction, but their deltas are authored.
+- No GPU timestamp query: `glass-gpu-test` prints CPU submission cost, not the
+  GPU execution time of the pass.
 - No pixel comparison against an iOS capture; that needs a device.
 
 The next reproductions to add are listed in `GLASS-IMPLEMENTATION-GAP.md` §4.

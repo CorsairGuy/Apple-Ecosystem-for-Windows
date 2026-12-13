@@ -1,0 +1,20 @@
+[package]
+name = "codec"
+description = "Кодеки: ALAC и AAC на symphonia; AAC-ELD и видео H.264/H.265 (программно или аппаратно) через libavcodec."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/CorsairGuy/AirPlay"
+publish = false
+
+
+[dependencies]
+symphonia = { version = "0.6", default-features = false, features = ["aac", "alac"] }
+thiserror = { version = "2" }
+ffmpeg-next = { version = "9", default-features = false, optional = true, features = ["codec", "format"] }
+
+[features]
+# AAC-ELD (звук зеркалирования экрана) через libavcodec. Нужны пакеты
+# разработки FFmpeg (libavcodec-dev) и clang для bindgen.
+ffmpeg = ["dep:ffmpeg-next"]

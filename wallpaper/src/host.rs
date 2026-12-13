@@ -19,10 +19,18 @@ extern "C" {
     fn overlay_create(owner: isize, x: i32, y: i32, width: i32, height: i32, context: i32) -> isize;
     fn overlay_show(hwnd: isize, show: i32);
     fn overlay_destroy(hwnd: isize);
+    fn presentation_message(saver: isize, message: u32, media: isize) -> i32;
+    fn presentation_active(saver: isize) -> i32;
+    fn presentation_saver_state(saver: isize, active: i32);
+    fn presentation_reap(saver: isize);
+    fn overlay_set_context(hwnd: isize, context: i32);
+    fn overlay_wants_music(hwnd: isize) -> i32;
 }
 
 /// `overlay.h` context for the saver surface.
 const OVERLAY_SAVER: i32 = 1;
+/// `overlay.h` context for the fullscreen music player.
+const OVERLAY_MUSIC: i32 = 4;
 use wallpaper_core::monitor::MonitorRect;
 use wallpaper_core::status::EngineStatus;
 
@@ -165,6 +173,9 @@ unsafe extern "system" fn surface_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if message == 0x8000 + 0x391 || message == 0x8000 + 0x392 {
+        return LRESULT(presentation_message(hwnd.0, message, wparam.0 as isize) as isize);
+    }
     if WM_INPUT_MESSAGES.contains(&message) {
         if message == 0x0200 {
             // Windows can send WM_MOUSEMOVE merely because the topmost
@@ -392,6 +403,18 @@ mod tests {
         assert_eq!(next_prefetch(&urls, &[2, 0, 1], 0), Some("second"));
         assert_eq!(next_prefetch(&urls, &[2, 0, 1], 1), None);
         assert_eq!(next_prefetch(&urls, &[2, 0, 1], 3), None);
+    }
+
+    #[test]
+    fn content_end_follows_the_real_idle_clock() {
+        // Used during playback: the desktop and the wallpaper timer come back.
+        assert!(!stays_after_content(45_000, 300.0, false));
+        assert!(!stays_after_content(0, 0.0, false));
+        // Away from the keyboard: the held saver frame and its clock return.
+        assert!(stays_after_content(300_000, 300.0, false));
+        assert!(stays_after_content(1_500, 1.0, false));
+        // A configuration that ignores input never lets this path leave.
+        assert!(stays_after_content(10, 300.0, true));
     }
 
     /// A 240 fps clip must be stepped eight times more often than a 30 fps one
@@ -623,7 +646,7 @@ impl Surface {
             return;
         }
         self.saver_shown = true;
-        unsafe { overlay_show(self.clock.0, 1); }
+        unsafe { if presentation_active(self.saver.0) == 0 { overlay_show(self.clock.0, 1); } }
         if let Some(video) = &mut self.video {
             video.saver_enabled(true);
         }
@@ -647,7 +670,7 @@ impl Surface {
         }
         desktop::show_saver(self.saver, self.rect, true);
         self.saver_shown = true;
-        unsafe { overlay_show(self.clock.0, 1); }
+        unsafe { if presentation_active(self.saver.0) == 0 { overlay_show(self.clock.0, 1); } }
     }
 
     /// Hides the saver. Nothing is reparented and the wallpaper window keeps
@@ -739,6 +762,19 @@ struct Host {
     /// The saver surface is prepared and waiting for its first decoded frame.
     saver_pending: bool,
     saver_pending_since: Instant,
+    /// A child window from the mirroring or HLS process owns the surface.
+    media_active: bool,
+    /// The core asked for the saver while content owned the window; the frame
+    /// is held and the clock waits for the content to end.
+    saver_deferred: bool,
+    /// The fullscreen music player is the current content of the surface.
+    music: bool,
+    /// Idle threshold from the engine configuration, used to decide what the
+    /// surface shows when content ends.
+    idle_seconds: f64,
+    /// The configuration forbids input from leaving the saver; the surface then
+    /// keeps the clock after content even when the machine was just used.
+    ignore_input: bool,
     /// Enter/leave cycles since the host started, for the activation check.
     cycles: u32,
     /// Foreground window class from the moment the cycle began.
@@ -826,6 +862,11 @@ impl Host {
             last_download_log: String::new(),
             saver_pending: false,
             saver_pending_since: Instant::now(),
+            media_active: false,
+            saver_deferred: false,
+            music: false,
+            idle_seconds: config.idle_seconds,
+            ignore_input: config.ignore_input,
             cycles: 0,
             focus_before: String::new(),
         };
@@ -857,12 +898,195 @@ impl Host {
         }
     }
 
+    /// Whether a media surface or the music player owns the shared window.
+    fn content_active(&self) -> bool {
+        self.media_active || self.music
+    }
+
+    /// Stops the shared decoder on the frame that is on screen. The saver and
+    /// the wallpaper window present the same texture, so holding it freezes the
+    /// desktop wallpaper too, without a seek or a second decoder.
+    fn hold_decoder(&mut self) {
+        for surface in &mut self.surfaces {
+            if let Some(video) = &mut surface.video {
+                video.pause();
+            }
+            surface.throttle.hold();
+            surface.pace = Some(Pace::Still);
+        }
+    }
+
+    /// Continues the shared clip where it stopped. Both surfaces still hold the
+    /// same frame, so the first new picture is the next one in the stream.
+    fn resume_decoder(&mut self) {
+        for surface in &mut self.surfaces {
+            if surface.kind == SurfaceKind::Video && surface.play {
+                if let Some(video) = &mut surface.video {
+                    video.play();
+                }
+                surface.throttle.play();
+                surface.pace = Some(Pace::Play);
+            }
+        }
+    }
+
+    /// Reveals the saver on the held frame after content finished while the
+    /// machine was still idle: the clock comes back and the decoder continues.
+    fn reveal_deferred_saver(&mut self) {
+        self.saver_deferred = false;
+        self.saver_pending = false;
+        for surface in &mut self.surfaces {
+            if surface.kind == SurfaceKind::Video && !surface.item.as_os_str().is_empty() {
+                surface.prepare_saver().ok();
+                surface.reveal_saver();
+                if let Some(video) = &mut surface.video {
+                    video.play();
+                }
+                surface.throttle.play();
+                surface.pace = Some(Pace::Play);
+            } else if surface.kind == SurfaceKind::Still {
+                surface.show_saver_still();
+            }
+        }
+    }
+
+    /// Watches the presentation children and the music state, and keeps the
+    /// shared surface consistent with them.
+    fn sync_content(&mut self, log: &mut Option<std::fs::File>) {
+        let media = self
+            .surfaces
+            .iter()
+            .any(|surface| unsafe { presentation_active(surface.saver.0) } != 0);
+        if media != self.media_active {
+            self.media_active = media;
+            if media {
+                // The surface appears on the frame that is already there; the
+                // decoder stops so both screens stay on that frame.
+                self.hold_decoder();
+                if self.saver {
+                    for surface in &self.surfaces {
+                        unsafe { presentation_saver_state(surface.saver.0, 1); }
+                    }
+                }
+                // The mirroring child draws into the saver window. The host's
+                // own composition visual sits above that window's content, so
+                // it is detached while the child owns the screen; otherwise a
+                // healthy decoded frame can still be hidden behind the
+                // wallpaper picture (or behind nothing at all) and the screen
+                // reads as black.
+                for surface in &mut self.surfaces {
+                    if let Some(video) = &mut surface.video {
+                        video.saver_suspend(true);
+                    }
+                }
+                debug(log, "CONTENT media start");
+            } else {
+                debug(log, "CONTENT media end");
+                for surface in &mut self.surfaces {
+                    if let Some(video) = &mut surface.video {
+                        video.saver_suspend(false);
+                    }
+                }
+                self.content_finished("media", log);
+            }
+        }
+        self.sync_music(log);
+    }
+
+    /// Decides what the surface shows after mirroring, HLS or the player ends.
+    fn content_finished(&mut self, kind: &str, log: &mut Option<std::fs::File>) {
+        let idle = desktop::idle_ms();
+        let idle_ready = self.stays_after_content(idle);
+        if self.saver {
+            if idle_ready {
+                // Away from the keyboard: the saved frame comes back with the
+                // clock and the decoder continues from that exact frame.
+                self.reveal_deferred_saver();
+            } else {
+                // Used while it played: the desktop comes back and the wallpaper
+                // continues; the core leaves the saver on this event.
+                self.saver_deferred = false;
+                push_event(Event::Input);
+            }
+        } else {
+            self.resume_decoder();
+        }
+        debug(
+            log,
+            &format!("CONTENT {kind} end idle_ms={idle} saver={} ready={idle_ready}", self.saver),
+        );
+    }
+
+    /// Whether the held saver frame (with its clock) comes back rather than the
+    /// desktop. `ignore_input` is a configuration promise that input never
+    /// leaves the saver, so it also forbids this path from taking it down.
+    fn stays_after_content(&self, idle_ms: u64) -> bool {
+        stays_after_content(idle_ms, self.idle_seconds, self.ignore_input)
+    }
+
+    /// Switches the shared surface between the clock and the fullscreen music
+    /// player. The player is a mode of this window, never a window of its own.
+    fn sync_music(&mut self, log: &mut Option<std::fs::File>) {
+        if self.media_active {
+            if self.music {
+                self.music = false;
+                for surface in &self.surfaces {
+                    unsafe { overlay_set_context(surface.clock.0, OVERLAY_SAVER); }
+                }
+                debug(log, "CONTENT music=false (media owns the surface)");
+            }
+            return;
+        }
+        let wanted = self
+            .surfaces
+            .iter()
+            .any(|surface| unsafe { overlay_wants_music(surface.clock.0) } != 0);
+        if wanted == self.music {
+            return;
+        }
+        self.music = wanted;
+        if wanted {
+            self.hold_decoder();
+        }
+        for surface in &mut self.surfaces {
+            unsafe {
+                overlay_set_context(surface.clock.0, if wanted { OVERLAY_MUSIC } else { OVERLAY_SAVER });
+            }
+            if wanted {
+                if !surface.saver_shown {
+                    if surface.kind == SurfaceKind::Video && !surface.item.as_os_str().is_empty() {
+                        surface.prepare_saver().ok();
+                        surface.reveal_saver();
+                    } else {
+                        surface.show_saver_still();
+                    }
+                }
+                unsafe { overlay_show(surface.clock.0, 1); }
+            } else if self.saver {
+                unsafe { overlay_show(surface.clock.0, 1); }
+            } else {
+                unsafe { overlay_show(surface.clock.0, 0); }
+                surface.conceal_saver();
+            }
+        }
+        if !wanted && !self.saver {
+            self.resume_decoder();
+        }
+        debug(log, &format!("CONTENT music={}", self.music));
+    }
+
     /// Applies the eased pace of every surface: full speed, still, or a
     /// single-frame advance.
     fn throttle_tick(&mut self, log_file: &mut Option<std::fs::File>) {
         let now = Instant::now();
         self.last_tick = now;
-        if self.saver_pending {
+        // A child that died without saying goodbye must not leave the surface
+        // owned by a window that no longer exists.
+        for surface in &self.surfaces {
+            unsafe { presentation_reap(surface.saver.0); }
+        }
+        self.sync_content(log_file);
+        if self.saver_pending && !self.content_active() {
             // The saver surface is fed from the shared decoder, so it holds a
             // presented frame as soon as the pipeline paints. A still surface
             // paints its own picture before its window appears.
@@ -908,12 +1132,24 @@ impl Host {
                 );
             }
         }
+        let content = self.content_active();
         for surface in &mut self.surfaces {
             if let Some(video) = &surface.video {
                 let fps = video.slot_fps(0);
                 if fps > 1.0 {
                     surface.fps = fps;
                 }
+            }
+            // Content owns the picture: the decoder stays on the held frame,
+            // whatever the core's pace asks for.
+            if content {
+                if surface.pace != Some(Pace::Still) {
+                    if let Some(video) = &mut surface.video {
+                        video.pause();
+                    }
+                    surface.pace = Some(Pace::Still);
+                }
+                continue;
             }
             let pace = surface.throttle.step(now, surface.fps);
             let Some(video) = &mut surface.video else {
@@ -1001,6 +1237,22 @@ impl Host {
     fn begin_saver(&mut self, log: &mut Option<std::fs::File>) {
         self.cycles += 1;
         self.focus_before = desktop::foreground_note();
+        if self.content_active() {
+            // The idle threshold passed while mirroring, HLS or the player owns
+            // the screen. The saver waits on the held frame instead of covering
+            // the content or showing the clock over it.
+            self.saver_deferred = true;
+            self.saver_pending = false;
+            self.hold_decoder();
+            for surface in &self.surfaces {
+                unsafe { presentation_saver_state(surface.saver.0, 1); }
+            }
+            debug(
+                log,
+                &format!("SAVER deferred cycle={} content=1", self.cycles),
+            );
+            return;
+        }
         let mut prepared: Option<i32> = Some(0);
         for surface in &mut self.surfaces {
             surface.step_probe = None;
@@ -1051,7 +1303,15 @@ impl Host {
     /// the pace settles.
     fn end_saver(&mut self, log: &mut Option<std::fs::File>) {
         let mut reached = 0.0;
+        let content = self.content_active();
         for surface in &mut self.surfaces {
+            if content {
+                // Content still owns the window: only the clock goes. Hiding
+                // the window here would take the mirroring or HLS picture with
+                // it, because that picture is a child of this window.
+                unsafe { overlay_show(surface.clock.0, 0); }
+                continue;
+            }
             if let Some(at) = surface.conceal_saver() {
                 reached = at;
             }
@@ -1175,11 +1435,12 @@ impl Host {
                     }
                 }
                 Command::Seek { position_ms } => {
+                    let content = self.content_active();
                     for surface in &mut self.surfaces {
                         // Entering the saver reuses the already displayed
                         // frame. Seeking the same clip here makes the shared
                         // surface jump immediately before it is revealed.
-                        if !self.saver_pending {
+                        if !self.saver_pending && !content {
                             if let Some(video) = &mut surface.video {
                                 video.seek_ms(position_ms);
                             }
@@ -1188,8 +1449,14 @@ impl Host {
                     }
                 }
                 Command::Play => {
+                    let content = self.content_active();
                     for surface in &mut self.surfaces {
                         surface.play = true;
+                        // Mirroring, HLS or the player is on screen: the
+                        // decoder keeps the held frame until it ends.
+                        if content {
+                            continue;
+                        }
                         // Desktop shows a still; only a visible saver may
                         // start the shared timeline.
                         if self.saver && surface.saver_shown && !self.saver_pending {
@@ -1592,6 +1859,15 @@ impl Host {
         self.surfaces.clear();
         desktop::destroy(self.notify);
     }
+}
+
+/// Whether the surface keeps the held saver frame once content ends.
+///
+/// Away from the keyboard the saver belongs on screen; if the machine was used
+/// while the content played, the desktop comes back and the wallpaper timer
+/// continues. A configuration that ignores input keeps the saver either way.
+fn stays_after_content(idle_ms: u64, idle_seconds: f64, ignore_input: bool) -> bool {
+    ignore_input || (idle_seconds > 0.0 && idle_ms as f64 >= idle_seconds * 1000.0)
 }
 
 fn create_event(name: &str, manual: bool) -> HANDLE {

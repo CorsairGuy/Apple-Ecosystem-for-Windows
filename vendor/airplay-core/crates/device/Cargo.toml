@@ -1,0 +1,15 @@
+[package]
+name = "device"
+description = "Битовые поля Features и StatusFlags, ответ /info, профили моделей."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/CorsairGuy/AirPlay"
+publish = false
+
+[dependencies]
+plist = { version = "1.7" }
+hex = { version = "0.4" }
+sha2 = { version = "0.10" }
+

@@ -47,6 +47,7 @@
 #include <objidl.h>
 #include <gdiplus.h>
 #include "overlay.h"
+#include "../native/presentation-client.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -60,7 +61,9 @@ typedef struct {
   GstVideoOverlay *overlay;
   GMainLoop *loop;
   HWND window;
-  HWND visual_overlay;
+  HWND presentation_host;
+  gboolean first_frame;
+  gboolean window_shown;
   HFONT title_font;
   HFONT body_font;
   HFONT hint_font;
@@ -140,67 +143,10 @@ static void mark(const char *what) {
 
 static gboolean pump_messages(gpointer data);
 
-/* The receiver runs as a background tray app, so the player it starts never
- * owns the foreground: Windows' foreground lock drops a plain
- * SetForegroundWindow and the window ends up behind the sender's window.
- * Take it explicitly: open the lock for the moment of the call (the user's
- * setting is restored right after), attach to the current foreground thread,
- * tap Alt (the shell treats that as the user granting focus) and only then
- * raise and activate the window. */
-static void take_foreground(HWND window) {
-  if (!window)
-    return;
-  if (GetForegroundWindow() == window)
-    return;
-
-  DWORD lock_timeout = 0;
-  SystemParametersInfoW(SPI_GETFOREGROUNDLOCKTIMEOUT, 0, &lock_timeout, 0);
-  SystemParametersInfoW(SPI_SETFOREGROUNDLOCKTIMEOUT, 0, NULL,
-                        SPIF_SENDCHANGE);
-
-  HWND previous = GetForegroundWindow();
-  DWORD previous_thread =
-      previous ? GetWindowThreadProcessId(previous, NULL) : 0;
-  DWORD thread = GetCurrentThreadId();
-  BOOL attached = FALSE;
-  if (previous_thread && previous_thread != thread)
-    attached = AttachThreadInput(thread, previous_thread, TRUE);
-
-  keybd_event(VK_MENU, 0, KEYEVENTF_EXTENDEDKEY, 0);
-  keybd_event(VK_MENU, 0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, 0);
-
-  SetWindowPos(window, HWND_TOP, 0, 0, 0, 0,
-               SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
-  BringWindowToTop(window);
-  SetForegroundWindow(window);
-  SetActiveWindow(window);
-  SetFocus(window);
-
-  if (attached)
-    AttachThreadInput(thread, previous_thread, FALSE);
-  SystemParametersInfoW(SPI_SETFOREGROUNDLOCKTIMEOUT, 0,
-                        (PVOID)(UINT_PTR)lock_timeout, SPIF_SENDCHANGE);
-}
-
-/* The console the receiver gives us is created after the window and can take
- * the foreground while it exists; a few short retries win it back and stop as
- * soon as the window is in front. */
-static gboolean refocus(gpointer data) {
-  App *app = data;
-  if (!app->window)
-    return G_SOURCE_REMOVE;
-  if (GetForegroundWindow() == app->window) {
-    fprintf(stderr, "FOCUS foreground after %d retries\n", app->focus_tries);
-    return G_SOURCE_REMOVE;
-  }
-  if (app->focus_tries >= 10) {
-    fprintf(stderr, "FOCUS still in background\n");
-    return G_SOURCE_REMOVE;
-  }
-  app->focus_tries++;
-  take_foreground(app->window);
-  return G_SOURCE_CONTINUE;
-}
+/* The picture belongs to the shared presentation window, which is topmost and
+ * non-activating. The player never takes focus or the foreground from the
+ * window the user is working in; the transport follows the pointer and the
+ * sender's own commands. */
 
 static void paint_notice(App *app, HDC dc) {
   RECT client;
@@ -365,6 +311,10 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT message, WPARAM wparam,
     DestroyWindow(hwnd);
     return 0;
   case WM_DESTROY:
+    if (app && app->presentation_host) {
+      presentation_send(app->presentation_host, PRESENTATION_END, hwnd, 1000);
+      app->presentation_host = NULL;
+    }
     PostQuitMessage(0);
     return 0;
   default:
@@ -1039,14 +989,11 @@ static void place_bar(App *app) {
   if (!app->window || !app->controls)
     return;
   RECT bar = bar_rect(app);
-  POINT origin = {0, 0};
-  ClientToScreen(app->window, &origin);
-  int x = origin.x + bar.left;
-  int y = origin.y + bar.top;
   int width = bar.right - bar.left;
   int height = bar.bottom - bar.top;
-  SetWindowPos(app->controls, HWND_TOP, x, y, width, height,
-               SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOREDRAW);
+  /* A child window is placed in its parent's client area. */
+  SetWindowPos(app->controls, HWND_TOP, bar.left, bar.top, width, height,
+               SWP_NOACTIVATE | SWP_NOREDRAW);
   controls_layout(app);
 }
 
@@ -1207,11 +1154,11 @@ static HWND create_controls(App *app) {
   class.hCursor = LoadCursor(NULL, IDC_ARROW);
   if (!RegisterClassW(&class) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
     return NULL;
-  /* Owned by the video window, so it stays above it without being topmost.
-   * Layered: paint_controls supplies premultiplied alpha, and the panel is
-   * rounded instead of a rectangle. */
-  return CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
-                         class_name, L" ", WS_POPUP, 0, 0, 1, 1,
+  /* A child of the video window: the video lives inside the shared topmost
+   * presentation surface, so a popup of its own would be composed below that
+   * window and never seen. Layered for the rounded, per-pixel-alpha panel. */
+  return CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_LAYERED,
+                         class_name, L" ", WS_CHILD, 0, 0, 1, 1,
                          app->window, NULL, instance, NULL);
 }
 
@@ -1285,31 +1232,48 @@ static HWND create_window(App *app, const wchar_t *title) {
   if (!RegisterClassW(&class) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
     return NULL;
 
-  POINT cursor;
-  GetCursorPos(&cursor);
-  HMONITOR monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY);
-  MONITORINFO info;
-  memset(&info, 0, sizeof info);
-  info.cbSize = sizeof info;
-  if (!GetMonitorInfoW(monitor, &info))
-    return NULL;
-
-  HWND window = CreateWindowExW(
-      WS_EX_TOOLWINDOW /* no taskbar button, like a TV overlay */, class_name,
-      title, WS_POPUP | WS_VISIBLE, info.rcMonitor.left, info.rcMonitor.top,
-      info.rcMonitor.right - info.rcMonitor.left,
-      info.rcMonitor.bottom - info.rcMonitor.top, NULL, NULL, instance, NULL);
-  if (!window)
-    return NULL;
-  ShowWindow(window, SW_SHOW);
-  app->visual_overlay = overlay_create(window, info.rcMonitor.left, info.rcMonitor.top,
-      info.rcMonitor.right - info.rcMonitor.left,
-      info.rcMonitor.bottom - info.rcMonitor.top, OVERLAY_PLAYER);
-  if (app->visual_overlay) overlay_show(app->visual_overlay, 1);
+  HWND host = presentation_find_host();
+  RECT rect;
+  HWND window = NULL;
+  if (host && GetClientRect(host, &rect) && rect.right > 0 && rect.bottom > 0) {
+    window = CreateWindowExW(
+        0, class_name, title, WS_CHILD | WS_CLIPSIBLINGS,
+        0, 0, rect.right, rect.bottom, host, NULL, instance, NULL);
+    if (!window)
+      return NULL;
+    /* Bounded: the shared surface is another process and this is the thread
+     * that has to keep the player window responsive. */
+    if (!presentation_send(host, PRESENTATION_BEGIN, window, 1000)) {
+      fprintf(stderr, "shared presentation surface is busy or unavailable\n");
+      DestroyWindow(window);
+      return NULL;
+    }
+    app->presentation_host = host;
+    /* The shared window already shows the frame it held; this window appears
+     * with the first decoded picture instead of a black rectangle. */
+  } else {
+    /* No wallpaper host: keep the previous standalone fullscreen window so a
+     * receiver without the shared surface still plays. */
+    POINT cursor;
+    GetCursorPos(&cursor);
+    HMONITOR monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO info;
+    memset(&info, 0, sizeof info);
+    info.cbSize = sizeof info;
+    if (!GetMonitorInfoW(monitor, &info))
+      return NULL;
+    window = CreateWindowExW(
+        WS_EX_TOOLWINDOW, class_name, title, WS_POPUP | WS_VISIBLE,
+        info.rcMonitor.left, info.rcMonitor.top,
+        info.rcMonitor.right - info.rcMonitor.left,
+        info.rcMonitor.bottom - info.rcMonitor.top, NULL, NULL, instance, NULL);
+    if (!window)
+      return NULL;
+    app->window_shown = TRUE;
+  }
+  app->window = window;
   GetCursorPos(&app->cursor);
   app->has_cursor = TRUE;
-  take_foreground(window);
-  g_timeout_add(150, refocus, app);
 
   app->title_font = make_font(24, FW_SEMIBOLD);
   app->body_font = make_font(14, FW_NORMAL);
@@ -1324,6 +1288,12 @@ static HWND create_window(App *app, const wchar_t *title) {
 
 static gboolean pump_messages(gpointer data) {
   App *app = data;
+  if (app->window && app->first_frame && !app->window_shown) {
+    app->window_shown = TRUE;
+    ShowWindow(app->window, SW_SHOW);
+    if (app->overlay)
+      gst_video_overlay_expose(app->overlay);
+  }
   MSG message;
   while (PeekMessageW(&message, NULL, 0, 0, PM_REMOVE)) {
     if (message.message == WM_QUIT) {
@@ -1449,6 +1419,26 @@ static void relax_certificate(GstElement *bin, GstElement *source,
     g_object_set(source, "ssl-strict", FALSE, NULL);
 }
 
+/* The window stays hidden until the sink receives its first picture: the
+ * shared presentation surface keeps showing the frame it held, so the switch
+ * has no black moment. */
+static GstPadProbeReturn on_first_frame(GstPad *pad, GstPadProbeInfo *info,
+                                        gpointer data) {
+  App *app = data;
+  (void)pad;
+  if ((info->type & GST_PAD_PROBE_TYPE_BUFFER) && app)
+    app->first_frame = TRUE;
+  return GST_PAD_PROBE_OK;
+}
+
+static void gate_first_frame(App *app, GstElement *sink) {
+  GstPad *pad = gst_element_get_static_pad(sink, "sink");
+  if (pad) {
+    gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_BUFFER, on_first_frame, app, NULL);
+    gst_object_unref(pad);
+  }
+}
+
 static GstElement *make_video_sink(App *app) {
   static const char *names[] = {"d3d11videosink", "glimagesink", "autovideosink",
                                 NULL};
@@ -1457,6 +1447,7 @@ static GstElement *make_video_sink(App *app) {
     if (!sink)
       continue;
     attach_overlay(app, sink);
+    gate_first_frame(app, sink);
     return sink;
   }
   return NULL;
@@ -1501,10 +1492,6 @@ static void report_streams(App *app, GstStreamCollection *collection) {
 /* --------------------------------------------------------------- control -- */
 
 static void quit_main(App *app) {
-  if (app->visual_overlay) {
-    overlay_destroy(app->visual_overlay);
-    app->visual_overlay = NULL;
-  }
   if (app->loop)
     g_main_loop_quit(app->loop);
 }

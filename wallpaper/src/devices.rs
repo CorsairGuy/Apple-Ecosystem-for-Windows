@@ -36,6 +36,7 @@ extern "C" {
         cap: c_int,
     ) -> *mut VideoOpaque;
     pub fn video_saver_enabled(video: *mut VideoOpaque, enabled: c_int);
+    pub fn video_saver_suspend(video: *mut VideoOpaque, suspend: c_int);
     pub fn video_saver_ready(video: *const VideoOpaque) -> c_int;
     pub fn video_presented(video: *const VideoOpaque) -> c_int;
     pub fn video_free(video: *mut VideoOpaque);
@@ -195,6 +196,12 @@ impl Video {
         unsafe { video_saver_enabled(self.raw, enabled as c_int) }
     }
 
+    /// Takes the host's own composition visual off the saver window while a
+    /// media child draws into it, and puts it back afterwards.
+    pub fn saver_suspend(&mut self, suspend: bool) {
+        unsafe { video_saver_suspend(self.raw, suspend as c_int) }
+    }
+
     /// The saver surface already holds a presented frame.
     pub fn saver_ready(&self) -> bool {
         unsafe { video_saver_ready(self.raw) != 0 }
@@ -309,7 +316,10 @@ impl Video {
 
     /// The pipeline clock, the queue probe and the element state on one line.
     pub fn stats(&self) -> String {
-        let mut buffer = [0i8; 256];
+        // Long enough for the whole line: the material and the frame-gap
+        // figures at the end were being cut off mid-value, which hides the
+        // numbers the clock work is measured with.
+        let mut buffer = [0i8; 512];
         unsafe { video_stats(self.raw, buffer.as_mut_ptr(), buffer.len() as c_int) };
         unsafe { CStr::from_ptr(buffer.as_ptr()) }
             .to_string_lossy()

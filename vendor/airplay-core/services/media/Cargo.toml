@@ -1,0 +1,43 @@
+[package]
+name = "media"
+description = "AirPlay media receive, transmit and local output interfaces."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/CorsairGuy/AirPlay"
+publish = false
+
+
+[features]
+default = []
+mirroring = ["dep:mirror"]
+hls = ["dep:hls", "dep:video", "hls/ffmpeg"]
+
+[dependencies]
+audio = { path = "../../crates/audio" }
+audio_stream = { path = "../../crates/audio_stream" }
+codec = { path = "../../crates/codec" }
+mirror = { path = "../../crates/mirror", optional = true }
+hls = { path = "../../crates/hls", optional = true }
+video = { path = "../../crates/video", optional = true }
+coordinator = { path = "../coordinator" }
+anyhow = { version = "1" }
+base64 = "0.22"
+clock = { path = "../../crates/clock" }
+tokio = { version = "1", features = ["process"] }
+plist = { version = "1.7" }
+rand = { version = "0.8" }
+pair = { path = "../../crates/pair" }
+crypto = { path = "../../crates/crypto" }
+mdns = { path = "../../crates/mdns" }
+rtsp = { path = "../../crates/rtsp" }
+rtp = { path = "../../crates/rtp" }
+timesync = { path = "../timesync" }
+fairplay = { path = "../../crates/fairplay" }
+tracing = { version = "0.1" }
+if-addrs = { version = "0.15" }
+libc = "0.2"
+
+[dev-dependencies]
+mrp = { path = "../../crates/mrp" }

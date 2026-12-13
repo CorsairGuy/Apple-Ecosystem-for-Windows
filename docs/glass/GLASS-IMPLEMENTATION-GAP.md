@@ -38,8 +38,9 @@ the digits. This is CONFIRMED by source.
 | 3+4 aberration samples | shader Pass 2 | implemented |
 | Edge ramp | shader Pass 4 | implemented |
 | Ring shadow / dark specular | shader Pass 6 | implemented (heuristic composition) |
-| Interaction state | `glass.h` | only idle/hover/pressed |
-| iOS metrics helpers | `glass/src/glass_ios_metrics.c` | implemented, **not connected** |
+| Interaction state | `glass.h`, `glass.c` | idle/rollover/pressed/deeplyPressed/disabled/focus/materialize/matchedGeometry; deltas AUTHORED |
+| State transition spring | `glass.c`, `overlay.c` | underdamped spring, duration/bounce/delay factor/min/max delay separate |
+| iOS metrics helpers | `glass/src/glass_ios_metrics.c` | spring connected to the control animation; blur/refraction helpers still test-only |
 
 ## 2. What does not match the recovered data
 
@@ -56,13 +57,13 @@ Consequence: the Windows `blur_alpha`/`blur_dist` parameters do **not** have the
 same semantics as the AIR uniforms. The presets cannot be reinterpreted without
 migration. Status: DIFFERENT.
 
-### 2.2 Background shift
+### 2.2 Background shift — RESOLVED in both paths
 
 The AIR shift is `amount * (1 - saturate(sqrt(t*(2-t))))` with
-`t = saturate(-d * inv_height)`. The Windows body shift is
-`bodyLens.x * saturate(1 - depth / bodyLens.y)` — a linear clamp, not the
-sqrt profile. The lens pass does use the sqrt profile, but the body/face pass
-does not. Status: DIFFERENT for the face pass.
+`t = saturate(-d * inv_height)`. The GPU body pass already used it; the CPU
+`shade_point` used the linear `amount * (1 - depth / body_height)` until this
+pass and now uses the same eased profile. The lens pass uses it in both.
+Status: CONFIRMED-FORMULA, AUTHORED-VALUES.
 
 ### 2.3 Composition
 
@@ -80,16 +81,23 @@ clock. Status: MISSING.
 
 ### 2.5 Interaction
 
-Only idle/hover/pressed. iOS has idle/disabled/rollover/pressed/deeplyPressed.
-The recovered CC and focus-border numbers are not used (correctly — they are
-surface-specific). Generic control timing is UNKNOWN. Status: PARTIAL.
+Eight states exist (idle, rollover, pressed, deeplyPressed, disabled, focus,
+`materialize`, `matchedGeometry`) and the player's transport now animates
+between them. The per-state deltas are AUTHORED — the binary gives the state
+vocabulary and the spring, not a generic surface recipe. The recovered
+ControlCenter and FocusBorder numbers are still not used (they are
+surface-specific). `materialize`/`matchedGeometry` change geometry in the
+caller, not here. Status: IMPLEMENTED-AUTHORED.
 
-### 2.6 iOS metrics not connected
+### 2.6 iOS metrics: spring connected, blur helpers not
 
-`glass_ios_metrics.c` implements the refraction normal branch, the tagged
-distance resolver, the V2 neighbour rule, the Quartz alpha differences, the
-background blur subexpression and the underdamped spring. `grep` shows no call
-site outside its own files. Status: IMPLEMENTED-UNCONNECTED.
+`glass_ios_spring_value_underdamped` is now called by
+`glass_state_transition_progress` (`glass.c`) and therefore by
+`overlay.c` for the transport pills. Duration (seconds), bounce (0..1),
+delay factor and the min/max delay are separate parameters in
+`GlassInteractionTiming`. The refraction normal branch, tagged distance
+resolver, V2 neighbour rule, Quartz alpha differences and background blur
+subexpression remain test-only. Status: PARTIAL-CONNECTED.
 
 ## 3. What is missing outright
 
@@ -103,8 +111,9 @@ site outside its own files. Status: IMPLEMENTED-UNCONNECTED.
 - The active recipe selection and post-modifier values.
 - Accessibility reduced-transparency/motion branches.
 - EDR/SDR holding tone.
-- `materialize` / `matchedGeometry` transition geometry.
-- Disabled and deeplyPressed parameters for most surfaces.
+- `materialize` / `matchedGeometry` transition geometry (only the state and a
+  key-light lift exist; the box/opacity animation is the caller's).
+- Recovered disabled/deeplyPressed values (the current deltas are authored).
 - macOS-specific behaviour (not traced).
 
 ## 4. What can be implemented next without guessing
@@ -112,11 +121,10 @@ site outside its own files. Status: IMPLEMENTED-UNCONNECTED.
 1. Connect `glass_ios_background_blur`, `glass_ios_quartz_blur_alphas` and
    `glass_ios_resolve_blur_distance*` to the GPU `resolve()` behind a new,
    separately named parameter set (do not reinterpret the old presets).
-2. Replace the body shift with the sqrt profile behind a flag.
-3. Add `disabled` and `deeplyPressed` enums without assigning values until a
-   recipe is recovered; expose them as config with an explicit "unknown" mark.
-4. Add a GPU-shader comparison for the AIR blur; the helper is already pinned by
+2. Add a GPU-shader comparison for the AIR blur; the helper is already pinned by
    `glass/tests/glass-ios-test.c`.
+3. Measure the spring against recorded iOS transitions before tuning
+   `duration`/`bounce`; the delay factor (seconds per pixel) is authored.
 
 ## 5. What must not be claimed
 
@@ -126,10 +134,15 @@ site outside its own files. Status: IMPLEMENTED-UNCONNECTED.
 - That the macOS and iOS render functions are equivalent. Their signatures
   differ and the macOS metallib was not decoded.
 
-## 6. Verification performed in this pass
+## 6. Verification performed on 2026-12-06
 
-- Source read of `glass_gpu.h`, `glass_gpu.c`, `glass.h`, `glass_ios_metrics.h`.
-- `grep` proving `glass_gpu_draw_frame`/`glass_gpu_create` are called from
-  `video.c`, and `glass_ios_*` has no external call site.
-- `glass/tests/glass-ios-test.c` built with gcc and run: 29 checks pass.
-- No product build and no pixel output; the saver path was not exercised.
+- `glass/tests/glass-ios-test.c`: 29 checks pass.
+- `glass/tests/glass-test.c` (now linked with `glass_ios_metrics.c` and
+  `glass_cpu.c`): 77 checks pass, including the eight interaction states, the
+  spring bounds/delay and the material blend.
+- `wallpaper/native/tests/glass-gpu-test.c`: shader compiles (vs/ps 5.0),
+  124 draws, one mask upload, four BMPs over light/dark/colour/pattern
+  backgrounds; 0.013 ms CPU submission per present, 5 us for the last draw.
+- `cargo build --release -p wallpaper` with MSYS2 UCRT64 gcc: success.
+- Not verified: GPU timestamp (no query yet), real saver pacing, visual match
+  against the WWDC frames, any iOS runtime value.

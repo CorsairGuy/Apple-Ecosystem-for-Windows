@@ -1,0 +1,26 @@
+[package]
+name = "video"
+description = "Декодирование видео на libavcodec и выдача кадров в подключаемый FrameSink."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/CorsairGuy/AirPlay"
+publish = false
+
+
+[dependencies]
+clock = { path = "../clock" }
+codec = { path = "../codec" }
+mirror = { path = "../mirror" }
+ffmpeg-next = { version = "9", default-features = false, optional = true, features = ["codec", "format"] }
+tokio = { version = "1", optional = true, features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "time", "signal", "sync"] }
+tracing = { version = "0.1" }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "time", "signal", "sync"] }
+
+[features]
+# Декодирование H.264/H.265 через libavcodec. Без неё остаётся только
+# планировщик показа [`Pacer`].
+ffmpeg = ["codec/ffmpeg", "dep:ffmpeg-next", "dep:tokio"]

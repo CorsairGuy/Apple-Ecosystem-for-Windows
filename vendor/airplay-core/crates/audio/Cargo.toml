@@ -1,0 +1,19 @@
+[package]
+name = "audio"
+description = "Вывод звука: lock-free кольцевой буфер, ресемплер, ALSA/PipeWire/WASAPI/CoreAudio."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/CorsairGuy/AirPlay"
+publish = false
+
+
+[dependencies]
+tracing = { version = "0.1" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libloading = { version = "0.8" }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+cpal = { version = "0.18" }

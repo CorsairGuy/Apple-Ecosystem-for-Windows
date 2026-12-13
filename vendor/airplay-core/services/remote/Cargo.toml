@@ -1,0 +1,30 @@
+[package]
+name = "remote"
+description = "Служба MediaRemote (аналог mediaremoted): карточка «Сейчас играет», пульт и громкость."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/CorsairGuy/AirPlay"
+publish = false
+
+[dependencies]
+anyhow = { version = "1" }
+coordinator = { path = "../coordinator" }
+crypto = { path = "../../crates/crypto" }
+device = { path = "../../crates/device" }
+discovery = { path = "../discovery" }
+identity = { path = "../identity" }
+media = { path = "../media" }
+mrp = { path = "../../crates/mrp" }
+plist = { version = "1.7" }
+rand = { version = "0.8" }
+rtsp = { path = "../../crates/rtsp" }
+sha2 = { version = "0.10" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "time", "signal", "sync"] }
+tracing = { version = "0.1" }
+uuid = { version = "1", features = ["v4", "v5"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+

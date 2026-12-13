@@ -1,0 +1,27 @@
+[package]
+name = "audio_stream"
+description = "Аудиопотоки AirPlay: realtime (тип 96) и buffered (тип 103), ALAC/AAC/PCM."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/CorsairGuy/AirPlay"
+publish = false
+
+
+[dependencies]
+audio = { path = "../audio" }
+clock = { path = "../clock" }
+crypto = { path = "../crypto" }
+codec = { path = "../codec" }
+rtp = { path = "../rtp" }
+socket2 = { version = "0.6" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "time", "signal", "sync"] }
+tracing = { version = "0.1" }
+
+[dev-dependencies]
+audio = { path = "../audio" }
+codec = { path = "../codec" }
+crypto = { path = "../crypto" }
+socket2 = { version = "0.6" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "time", "signal", "sync"] }

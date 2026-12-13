@@ -36,6 +36,9 @@
 #include <gst/d3d11/gstd3d11.h>
 #include <gst/video/videooverlay.h>
 
+#include "overlay.h"
+#include "glass_gpu.h"
+
 #include <d3d11.h>
 #include <dxgi1_2.h>
 
@@ -134,7 +137,9 @@ static HRESULT comp_create_target(CompDevice *device, int slot, HWND hwnd,
                                   CompTarget **out) {
   typedef HRESULT(STDMETHODCALLTYPE *Fn)(void *, HWND, BOOL, CompTarget **);
   Fn fn = (Fn)((void **)device->lpVtbl)[slot];
-  return fn(device, hwnd, TRUE, out);
+  /* The saver is the background of the shared presentation window. Its
+   * child video surfaces must be composed above this visual. */
+  return fn(device, hwnd, FALSE, out);
 }
 
 typedef struct {
@@ -186,16 +191,126 @@ struct Video {
   CompTarget *saver_target;
   CompVisual *saver_visual;
   int desktop_composition;
-  /* A step event with intermediate=TRUE leaves the sink waiting for the next
+      /* A step event with intermediate=TRUE leaves the sink waiting for the next
    * step; the sequence must be closed or no frame is ever delivered again. */
   int stepping;
   int saver_enabled;
+  /* True while a media child owns the saver window and the host's own
+   * composition visual has been detached from it. */
+  int saver_suspended;
   gint presented;
   gint saver_frames;
+  /* Samples that reached the appsink and produced no picture, by reason. A
+   * silent early return here is invisible in the picture (the window keeps the
+   * last frame) and in `state` (the pipeline reads PLAYING), which is what a
+   * frozen saver looks like from the log. */
+  gint drop_memory;    /* not Direct3D11 memory */
+  gint drop_presenter; /* the swap chain could not be created */
+  gint drop_texture;   /* the memory had no texture handle */
   char present_error[256];
+  /* Glass backdrop for the clock: a reduced readback of the presented frame.
+   * The GPU builds a mip chain of the frame first, so the map only ever moves
+   * the small level; the clock reads the same picture, never a screen
+   * capture. Only the smallest level is copied to CPU memory. */
+  ID3D11Texture2D *glass_pyramid;
+  ID3D11ShaderResourceView *glass_view;
+  int glass_levels;
+  int glass_mip_width, glass_mip_height;
+  ID3D11Texture2D *glass_staging;
+  int glass_width, glass_height;
+  ULONGLONG glass_at;
+  int glass_ms;
+  unsigned char *glass_pixels;
+  int glass_capacity;
+  /* What the readback path last managed to do, for the log. */
+  int glass_path; /* 0 = none, 1 = mip chain, 2 = full copy */
+  /* The readback runs on its own thread. A map of a staging texture waits for
+   * the GPU, and doing that inside the appsink callback blocks the streaming
+   * thread: the pipeline then reads as PLAYING while its position and frame
+   * counters stop, which is exactly a saver frozen on one picture. The callback
+   * now only queues an ordered GPU copy and returns; the mip build, the small
+   * copy and the map happen here. */
+  HANDLE glass_thread;
+  HANDLE glass_wake;
+  CRITICAL_SECTION glass_lock;
+  int glass_quit;
+  int glass_pending;
+  int glass_busy;
+  unsigned long long glass_readbacks;
+  unsigned long long glass_skipped;
+  unsigned long long glass_map_stalls;
+
+
+
+  /* The clock material on the GPU. It shades the digits into the saver frame
+   * itself, so the material reads the picture it sits on instead of a copy of
+   * it, and none of it runs on the streaming thread's waiting path. */
+  GlassGpu *glass_gpu;
+  int glass_gpu_failed;
+  unsigned long long clock_draws;
+  unsigned long long clock_glyphs;
+  unsigned long long clock_micros;
+  unsigned long long clock_direct_frames;
+
+  /* Pacing, measured on the pictures that reach the surfaces. `gap_*` is the
+   * distance between two presented frames: a hitch is a gap far above the
+   * clip's own frame duration. `lock_wait_*` is how long the streaming thread
+   * waited for the decoder's device lock, which is what a competing reader
+   * shows up as. */
+  gint64 last_present_us;
+  double gap_sum_ms;
+  double gap_max_ms;
+  unsigned long long gap_count;
+  unsigned long long gap_over;
+  /* The same two numbers for the current 300-frame window. The cumulative
+   * maximum keeps the first-frame stall of a session forever and hides what a
+   * steady run looks like. */
+  double gap_win_max_ms;
+  unsigned long long gap_win_over;
+  unsigned long long lock_wait_max_us;
+  unsigned long long present_max_us;
+  /* Per-interval split of the frame: the two surfaces are timed apart so
+   * a stall can be attributed to one of them, and the counters are reset
+   * every time the stats line is written. */
+  unsigned long long win_frames;
+  unsigned long long win_desktop_us;
+  unsigned long long win_desktop_max_us;
+  unsigned long long win_saver_us;
+  unsigned long long win_saver_max_us;
+  /* The window the stats line reports: the last 600 presented frames
+   * (about five seconds), rotated by the streaming thread. */
+  unsigned long long last_win_frames;
+  unsigned long long last_win_desktop_us;
+  unsigned long long last_win_desktop_max_us;
+  unsigned long long last_win_saver_us;
+  unsigned long long last_win_saver_max_us;
+  double last_win_gap_max_ms;
+  unsigned long long last_win_gap_over;
+  /* Why the GPU material is not in use, when it is not. */
+  char clock_error[160];
+
+  /* Pacing. Pause, play and step change the state of a live d3d11 pipeline;
+   * that change can wait on the streaming thread, which may itself be waiting
+   * inside the compositor. Doing it on the caller's thread froze the window
+   * that owns the saver surface (and its mirroring child with it), so the
+   * requests are handed to a worker and the caller returns at once. */
+  CRITICAL_SECTION pace_lock;
+  CONDITION_VARIABLE pace_wake;
+  CONDITION_VARIABLE pace_settle;
+  HANDLE pace_thread;
+  int pace_quit;
+  int pace_busy;
+  int pace_state; /* requested GstState, 0 = none */
+  int pace_step;  /* frames requested */
+  unsigned long long pace_done;
 
   char error[512];
 };
+
+static void glass_textures_release(Video *v);
+/* Pacing state changes are handled by the worker; these only queue them. */
+static void pace_drain(Video *v);
+static void glass_readback_stop(Video *v);
 
 static GstPadProbeReturn on_queue_pad(GstPad *pad, GstPadProbeInfo *info,
                                       gpointer user_data) {
@@ -327,6 +442,7 @@ static void release_presenter(Video *v) {
     v->factory->lpVtbl->Release(v->factory);
     v->factory = NULL;
   }
+  glass_textures_release(v);
   if (v->gst_device) {
     gst_object_unref(v->gst_device);
     v->gst_device = NULL;
@@ -342,7 +458,11 @@ static int swap_chain_desc(DXGI_SWAP_CHAIN_DESC1 *desc, int width, int height) {
   desc->Format = DXGI_FORMAT_B8G8R8A8_UNORM;
   desc->SampleDesc.Count = 1;
   desc->BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-  desc->BufferCount = 2;
+  /* A flip-model chain with two buffers blocks in Present as soon as the
+   * compositor still holds both: the wait is a vblank, and a vblank spent
+   * waiting is a frame the saver cannot show on time. Three buffers let the
+   * frame be queued instead of waited for. */
+  desc->BufferCount = 3;
   desc->Scaling = DXGI_SCALING_STRETCH;
   desc->SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
   desc->AlphaMode = DXGI_ALPHA_MODE_IGNORE;
@@ -485,6 +605,391 @@ static int present_into(Video *v, IDXGISwapChain1 *chain, ID3D11Resource *source
   return hr == S_OK || hr == DXGI_STATUS_OCCLUDED;
 }
 
+static void glass_textures_release(Video *v) {
+  if (v->glass_view) v->glass_view->lpVtbl->Release(v->glass_view);
+  if (v->glass_pyramid) v->glass_pyramid->lpVtbl->Release(v->glass_pyramid);
+  if (v->glass_staging) v->glass_staging->lpVtbl->Release(v->glass_staging);
+  v->glass_view = NULL;
+  v->glass_pyramid = NULL;
+  v->glass_staging = NULL;
+  v->glass_levels = 0;
+  v->glass_mip_width = v->glass_mip_height = 0;
+  v->glass_width = v->glass_height = 0;
+}
+
+/* Builds the mip chain and the small staging texture the clock reads. The GPU
+ * downsamples; only the chosen level crosses the bus. Returns 0 when the
+ * device refuses the chain, in which case a plain full copy is used. */
+static int glass_textures_prepare(Video *v) {
+  if (v->glass_pyramid && v->glass_staging && v->glass_width == v->width &&
+      v->glass_height == v->height)
+    return 1;
+  glass_textures_release(v);
+  int levels = 1;
+  while ((v->width >> levels) >= 640 && levels < 5) levels++;
+  int mip_w = v->width >> (levels - 1);
+  int mip_h = v->height >> (levels - 1);
+  D3D11_TEXTURE2D_DESC desc;
+  memset(&desc, 0, sizeof desc);
+  desc.Width = (UINT)v->width;
+  desc.Height = (UINT)v->height;
+  desc.MipLevels = (UINT)levels;
+  desc.ArraySize = 1;
+  desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+  desc.SampleDesc.Count = 1;
+  desc.Usage = D3D11_USAGE_DEFAULT;
+  desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+  desc.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
+  if (FAILED(v->device->lpVtbl->CreateTexture2D(v->device, &desc, NULL,
+                                                &v->glass_pyramid)) ||
+      !v->glass_pyramid)
+    goto fallback;
+  if (FAILED(v->device->lpVtbl->CreateShaderResourceView(
+          v->device, (ID3D11Resource *)v->glass_pyramid, NULL, &v->glass_view)) ||
+      !v->glass_view)
+    goto fallback;
+  D3D11_TEXTURE2D_DESC staging;
+  memset(&staging, 0, sizeof staging);
+  staging.Width = (UINT)mip_w;
+  staging.Height = (UINT)mip_h;
+  staging.MipLevels = 1;
+  staging.ArraySize = 1;
+  staging.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+  staging.SampleDesc.Count = 1;
+  staging.Usage = D3D11_USAGE_STAGING;
+  staging.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+  if (FAILED(v->device->lpVtbl->CreateTexture2D(v->device, &staging, NULL,
+                                                &v->glass_staging)) ||
+      !v->glass_staging)
+    goto fallback;
+  v->glass_levels = levels;
+  v->glass_mip_width = mip_w;
+  v->glass_mip_height = mip_h;
+  v->glass_width = v->width;
+  v->glass_height = v->height;
+  v->glass_path = 1;
+  return 1;
+
+fallback:
+  glass_textures_release(v);
+  memset(&desc, 0, sizeof desc);
+  desc.Width = (UINT)v->width;
+  desc.Height = (UINT)v->height;
+  desc.MipLevels = 1;
+  desc.ArraySize = 1;
+  desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+  desc.SampleDesc.Count = 1;
+  desc.Usage = D3D11_USAGE_STAGING;
+  desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+  if (FAILED(v->device->lpVtbl->CreateTexture2D(v->device, &desc, NULL,
+                                                &v->glass_staging)) ||
+      !v->glass_staging) {
+    v->glass_staging = NULL;
+    return 0;
+  }
+  v->glass_levels = 1;
+  v->glass_mip_width = v->width;
+  v->glass_mip_height = v->height;
+  v->glass_width = v->width;
+  v->glass_height = v->height;
+  v->glass_path = 2;
+  return 1;
+}
+
+/* Copies a reduced copy of the presented frame into the clock overlay.
+ *
+ * The digit material samples the saver picture, so it has to come from the
+ * decoder, not from a capture of the screen. The readback used to map the full
+ * frame every 500 ms: at 4K that is a 33 MB copy out of the GPU plus a 33 MB
+ * map, which stalls the streaming thread and shows as a hitch in the picture.
+ * The frame is now reduced by the GPU's mip chain first, so only about half a
+ * megabyte is mapped, eight times a second, and only while the clock is on
+ * screen. */
+/* Runs on the readback worker, never on the streaming thread. */
+static void glass_readback_run(Video *v) {
+  if (!v->saver || !v->device || !v->context) return;
+  int step = 1;
+  gst_d3d11_device_lock(v->gst_device);
+  /* A resolution change releases the textures while this worker may be
+   * between requests; the pointers are read under the device lock, which the
+   * releasing path also holds, so a null here means the chain is being rebuilt
+   * and this read is simply skipped. */
+  if (!v->glass_pyramid || !v->glass_staging || !v->glass_view ||
+      v->glass_levels <= 0) {
+    gst_d3d11_device_unlock(v->gst_device);
+    return;
+  }
+  int levels = v->glass_levels;
+  int out_w = v->glass_mip_width;
+  int out_h = v->glass_mip_height;
+  if (levels > 1) {
+    v->context->lpVtbl->GenerateMips(v->context, v->glass_view);
+    D3D11_BOX box;
+    memset(&box, 0, sizeof box);
+    box.right = (UINT)out_w;
+    box.bottom = (UINT)out_h;
+    box.back = 1;
+    v->context->lpVtbl->CopySubresourceRegion(
+        v->context, (ID3D11Resource *)v->glass_staging, 0, 0, 0, 0,
+        (ID3D11Resource *)v->glass_pyramid, (UINT)(levels - 1), &box);
+  } else {
+    while (v->width / (step * 2) >= 480) step++;
+    out_w = (v->width + step - 1) / step;
+    out_h = (v->height + step - 1) / step;
+  }
+
+  D3D11_MAPPED_SUBRESOURCE mapped;
+  memset(&mapped, 0, sizeof mapped);
+  HRESULT mapped_hr = E_FAIL;
+  int tries = 0;
+  int stalled = 0;
+  for (;;) {
+    mapped_hr = v->context->lpVtbl->Map(v->context,
+                                        (ID3D11Resource *)v->glass_staging, 0,
+                                        D3D11_MAP_READ,
+                                        D3D11_MAP_FLAG_DO_NOT_WAIT, &mapped);
+    if (SUCCEEDED(mapped_hr)) break;
+    if (mapped_hr != DXGI_ERROR_WAS_STILL_DRAWING || ++tries > 200) {
+      stalled = 1;
+      break;
+    }
+    /* The GPU is still writing the copy. The wait happens with the device
+     * lock released: holding it across a Sleep would hand the streaming
+     * thread's own picture to this reader's timing, which is a hitch in the
+     * video for every map attempt. */
+    gst_d3d11_device_unlock(v->gst_device);
+    Sleep(1);
+    gst_d3d11_device_lock(v->gst_device);
+    /* A resize can release the staging texture while the lock is open. */
+    if (!v->glass_staging || !v->glass_pyramid ||
+        v->glass_width != v->width || v->glass_height != v->height) {
+      gst_d3d11_device_unlock(v->gst_device);
+      v->glass_map_stalls++;
+      return;
+    }
+  }
+  if (stalled) {
+    if (mapped_hr == DXGI_ERROR_WAS_STILL_DRAWING) v->glass_map_stalls++;
+    gst_d3d11_device_unlock(v->gst_device);
+    return;
+  }
+  if (!mapped.pData) {
+    v->context->lpVtbl->Unmap(v->context, (ID3D11Resource *)v->glass_staging, 0);
+    gst_d3d11_device_unlock(v->gst_device);
+    return;
+  }
+  int copied = 0;
+  int needed = out_w * out_h * 4;
+  if (v->glass_capacity < needed) {
+    unsigned char *grown = realloc(v->glass_pixels, (size_t)needed);
+    if (grown) {
+      v->glass_pixels = grown;
+      v->glass_capacity = needed;
+    }
+  }
+  if (v->glass_pixels) {
+    const unsigned char *base = (const unsigned char *)mapped.pData;
+    if (step == 1) {
+      for (int y = 0; y < out_h; y++)
+        memcpy(v->glass_pixels + (size_t)y * out_w * 4,
+               base + (size_t)y * mapped.RowPitch, (size_t)out_w * 4);
+    } else {
+      for (int y = 0; y < out_h; y++) {
+        const unsigned char *row = base + (size_t)(y * step) * mapped.RowPitch;
+        unsigned char *out = v->glass_pixels + (size_t)y * out_w * 4;
+        for (int x = 0; x < out_w; x++) {
+          const unsigned char *pixel = row + (size_t)(x * step) * 4;
+          out[x * 4 + 0] = pixel[0];
+          out[x * 4 + 1] = pixel[1];
+          out[x * 4 + 2] = pixel[2];
+          out[x * 4 + 3] = 255;
+        }
+      }
+    }
+    /* A staged texture is opaque; the mip copy keeps the source alpha, which
+     * is not meaningful for decoded video. */
+    for (int i = 0; i < out_w * out_h; i++) v->glass_pixels[i * 4 + 3] = 255;
+    v->context->lpVtbl->Unmap(v->context,
+                              (ID3D11Resource *)v->glass_staging, 0);
+    copied = 1;
+  } else {
+    v->context->lpVtbl->Unmap(v->context,
+                              (ID3D11Resource *)v->glass_staging, 0);
+  }
+  gst_d3d11_device_unlock(v->gst_device);
+  /* Handing the copy to the layered window allocates and takes the overlay's
+   * lock; doing that under the device lock would make the video thread wait
+   * for the overlay's repaint. */
+  if (copied)
+    overlay_publish_saver_frame(v->saver, v->glass_pixels, out_w, out_h,
+                                out_w * 4);
+  v->glass_readbacks++;
+}
+
+static DWORD WINAPI glass_readback_worker(void *parameter) {
+  Video *v = (Video *)parameter;
+  for (;;) {
+    WaitForSingleObject(v->glass_wake, 200);
+    EnterCriticalSection(&v->glass_lock);
+    int quit = v->glass_quit;
+    int run = !quit && v->glass_pending;
+    if (run) {
+      v->glass_pending = 0;
+      v->glass_busy = 1;
+    }
+    LeaveCriticalSection(&v->glass_lock);
+    if (quit) break;
+    if (!run) continue;
+    glass_readback_run(v);
+    EnterCriticalSection(&v->glass_lock);
+    v->glass_busy = 0;
+    LeaveCriticalSection(&v->glass_lock);
+  }
+  return 0;
+}
+
+static int glass_readback_start(Video *v) {
+  if (v->glass_thread) return 1;
+  InitializeCriticalSection(&v->glass_lock);
+  v->glass_wake = CreateEventW(NULL, FALSE, FALSE, NULL);
+  if (!v->glass_wake) return 0;
+  v->glass_thread = CreateThread(NULL, 0, glass_readback_worker, v, 0, NULL);
+  return v->glass_thread != NULL;
+}
+
+/* Called when the pipeline goes away and before the textures are released. */
+static void glass_readback_stop(Video *v) {
+  if (v->glass_thread) {
+    EnterCriticalSection(&v->glass_lock);
+    v->glass_quit = 1;
+    LeaveCriticalSection(&v->glass_lock);
+    if (v->glass_wake) SetEvent(v->glass_wake);
+    WaitForSingleObject(v->glass_thread, 5000);
+    CloseHandle(v->glass_thread);
+    v->glass_thread = NULL;
+    DeleteCriticalSection(&v->glass_lock);
+  }
+  if (v->glass_wake) {
+    CloseHandle(v->glass_wake);
+    v->glass_wake = NULL;
+  }
+  v->glass_quit = 0;
+  v->glass_pending = 0;
+  v->glass_busy = 0;
+}
+
+/* Queues the readback of the presented frame.
+ *
+ * Runs on the streaming thread inside the appsink callback with the device
+ * lock held, so it does exactly one thing: an ordered GPU copy into our own
+ * texture. No mip build, no map, no wait. The worker does the rest. */
+static void publish_glass_frame(Video *v, ID3D11Resource *texture,
+                                guint subresource) {
+  if (!v->saver || !texture || !v->device || !v->context) return;
+  ULONGLONG now = GetTickCount64();
+  /* The material sits on this copy, so it has to be recent: a 120 ms cadence
+   * lagged the picture behind visibly whenever the background moved fast. The
+   * read itself is now off the streaming thread, so the price is a mip build
+   * and a small map at this rate, not a stalled pipeline. */
+  int interval = v->glass_ms > 0 ? v->glass_ms : 40;
+  if (v->glass_at && now - v->glass_at < (ULONGLONG)interval) return;
+  if (!overlay_saver_frame_wanted(v->saver)) return;
+  if (v->width < 2 || v->height < 2) return;
+  if (!glass_textures_prepare(v) || !glass_readback_start(v)) return;
+  v->glass_at = now;
+  if (v->glass_levels > 1) {
+    v->context->lpVtbl->CopySubresourceRegion(
+        v->context, (ID3D11Resource *)v->glass_pyramid, 0, 0, 0, 0, texture,
+        subresource, NULL);
+  } else {
+    v->context->lpVtbl->CopySubresourceRegion(
+        v->context, (ID3D11Resource *)v->glass_staging, 0, 0, 0, 0, texture,
+        subresource, NULL);
+  }
+  EnterCriticalSection(&v->glass_lock);
+  /* A run that is already under way may be reading the pixels that were just
+   * overwritten; queue one more pass so the material ends up on the newest
+   * copy. `skipped` counts those coalesced requests. */
+  if (v->glass_busy || v->glass_pending) v->glass_skipped++;
+  v->glass_pending = 1;
+  SetEvent(v->glass_wake);
+  LeaveCriticalSection(&v->glass_lock);
+}
+
+/* ---- the clock, on the GPU ---------------------------------------------- */
+
+/* The digits of the clock are shaded into the saver's own back buffer, right
+ * after the picture is copied into it. The material samples that picture, so
+ * the body and the rim follow the video in the same present: no copy leaves
+ * the GPU, and the frame that is about to be shown is the frame behind the
+ * glass. */
+typedef struct {
+  Video *video;
+  ID3D11Texture2D *target;
+  ID3D11Resource *source;
+  guint subresource;
+  ID3D11ShaderResourceView *source_view; /* borrowed from the current sample */
+  int drawn;
+} ClockDraw;
+
+static int clock_visit(void *context, const GlassGpuLayer *layers, int count,
+                       const float clip[4]) {
+  ClockDraw *job = (ClockDraw *)context;
+  Video *v = job->video;
+  int drawn = glass_gpu_draw_frame(v->glass_gpu, job->target, job->source,
+                                   job->subresource, job->source_view,
+                                   v->width, v->height, clip[0], clip[1],
+                                   clip[2], clip[3], layers, count,
+                                   (double)GetTickCount64() / 1000.0);
+  if (drawn > 0) {
+    job->drawn = drawn;
+    v->clock_draws++;
+    v->clock_glyphs += (unsigned long long)drawn;
+    v->clock_micros = glass_gpu_last_micros(v->glass_gpu);
+    if (glass_gpu_last_direct(v->glass_gpu)) v->clock_direct_frames++;
+  }
+  return drawn;
+}
+
+/* Creates the material once and tells the overlay whether to keep painting the
+ * digits itself. A failure is final for this pipeline: the CPU path stays, and
+ * the reason is in the log line. */
+static int glass_gpu_available(Video *v) {
+  if (v->glass_gpu) return glass_gpu_ready(v->glass_gpu);
+  if (v->glass_gpu_failed || !v->device || !v->context || !v->saver) return 0;
+  v->glass_gpu = glass_gpu_create(v->device, v->context);
+  if (!glass_gpu_ready(v->glass_gpu)) {
+    snprintf(v->clock_error, sizeof v->clock_error, "%s",
+             v->glass_gpu ? glass_gpu_error(v->glass_gpu) : "no material object");
+    v->glass_gpu_failed = 1;
+    overlay_clock_gpu_active(v->saver, 0);
+    return 0;
+  }
+  overlay_clock_gpu_active(v->saver, 1);
+  return 1;
+}
+
+/* Copies the picture into the saver surface, shades the clock over it on the
+ * GPU and presents once. */
+static int present_saver(Video *v, ID3D11Resource *source, guint subresource,
+                         ID3D11ShaderResourceView *view) {
+  if (!v->saver_chain) return 0;
+  ID3D11Texture2D *back = NULL;
+  HRESULT hr = v->saver_chain->lpVtbl->GetBuffer(
+      v->saver_chain, 0, &kIidD3D11Texture2D, (void **)&back);
+  if (FAILED(hr) || !back) return 0;
+  v->context->lpVtbl->CopySubresourceRegion(v->context, (ID3D11Resource *)back,
+                                            0, 0, 0, 0, source, subresource,
+                                            NULL);
+  if (glass_gpu_available(v)) {
+    ClockDraw job = {v, back, source, subresource, view, 0};
+    overlay_clock_gpu(v->saver, clock_visit, &job);
+  }
+  back->lpVtbl->Release(back);
+  hr = v->saver_chain->lpVtbl->Present(v->saver_chain, 0, 0);
+  return hr == S_OK || hr == DXGI_STATUS_OCCLUDED;
+}
+
 static void present_sample(Video *v, GstSample *sample) {
   GstBuffer *buffer = gst_sample_get_buffer(sample);
   GstCaps *caps = gst_sample_get_caps(sample);
@@ -498,25 +1003,114 @@ static void present_sample(Video *v, GstSample *sample) {
     }
   }
   GstMemory *memory = buffer ? gst_buffer_peek_memory(buffer, 0) : NULL;
-  if (!memory || !gst_is_d3d11_memory(memory)) return;
+  if (!memory || !gst_is_d3d11_memory(memory)) {
+    g_atomic_int_inc(&v->drop_memory);
+    return;
+  }
   GstD3D11Memory *d3d_memory = (GstD3D11Memory *)memory;
   if (!v->desktop_chain || width != v->width || height != v->height) {
     ensure_com();
-    if (!create_presenter(v, d3d_memory->device, width, height)) return;
+    if (!create_presenter(v, d3d_memory->device, width, height)) {
+      g_atomic_int_inc(&v->drop_presenter);
+      return;
+    }
   }
   ID3D11Resource *texture =
       gst_d3d11_memory_get_resource_handle(d3d_memory);
   guint subresource = gst_d3d11_memory_get_subresource_index(d3d_memory);
+  if (!texture || !v->context) {
+    g_atomic_int_inc(&v->drop_texture);
+    return;
+  }
   if (texture && v->context) {
+    /* View creation takes the memory's own lock. Get it before taking the
+     * shared D3D device lock, as the compositor does, to avoid lock inversion. */
+    ID3D11ShaderResourceView *source_view = NULL;
+    if (v->saver_chain && gst_d3d11_memory_get_shader_resource_view_size(d3d_memory) > 0)
+      source_view = gst_d3d11_memory_get_shader_resource_view(d3d_memory, 0);
+    LARGE_INTEGER frequency, before, locked, after;
+    QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&before);
     gst_d3d11_device_lock(v->gst_device);
-    present_into(v, v->desktop_chain, texture, subresource, 1);
+    QueryPerformanceCounter(&locked);
+    /* While the saver covers the screen the desktop surface is not visible, so
+     * it is still fed (the reveal then shows the same picture) but without a
+     * vblank wait: that wait blocks this decoder's own sink thread, and two
+     * surfaces waiting on the same refresh is how a frame lands a whole refresh
+     * late now and then. With the saver away the desktop is the visible one and
+     * keeps its waiter. */
+    int saver_up = v->saver_enabled && !v->saver_suspended && v->saver_chain;
+    LARGE_INTEGER stage_a, stage_b, stage_c;
+    QueryPerformanceCounter(&stage_a);
+    present_into(v, v->desktop_chain, texture, subresource, saver_up ? 0 : 1);
+    QueryPerformanceCounter(&stage_b);
     /* A composition swap chain is presented to DirectComposition, not to a
      * window, so it keeps the current frame while the saver window is hidden.
      * The waiter is not used there: the desktop present already paced the
-     * frame against the refresh, and a second vblank wait would halve it. */
+     * frame against the refresh, and a second vblank wait would halve it. The
+     * clock is shaded into that surface before it is presented, so the digits
+     * and the picture they sit on leave together. */
     int saver_presented =
-        present_into(v, v->saver_chain, texture, subresource, 0);
+        present_saver(v, (ID3D11Resource *)texture, subresource, source_view);
+    QueryPerformanceCounter(&stage_c);
+    if (frequency.QuadPart > 0) {
+      unsigned long long desktop_us =
+          (unsigned long long)((stage_b.QuadPart - stage_a.QuadPart) * 1000000 /
+                               frequency.QuadPart);
+      unsigned long long saver_us =
+          (unsigned long long)((stage_c.QuadPart - stage_b.QuadPart) * 1000000 /
+                               frequency.QuadPart);
+      v->win_frames++;
+      v->win_desktop_us += desktop_us;
+      v->win_saver_us += saver_us;
+      if (desktop_us > v->win_desktop_max_us) v->win_desktop_max_us = desktop_us;
+      if (saver_us > v->win_saver_max_us) v->win_saver_max_us = saver_us;
+      if (v->win_frames >= 300) {
+        v->last_win_frames = v->win_frames;
+        v->last_win_desktop_us = v->win_desktop_us / v->win_frames;
+        v->last_win_desktop_max_us = v->win_desktop_max_us;
+        v->last_win_saver_us = v->win_saver_us / v->win_frames;
+        v->last_win_saver_max_us = v->win_saver_max_us;
+        v->last_win_gap_max_ms = v->gap_win_max_ms;
+        v->last_win_gap_over = v->gap_win_over;
+        v->gap_win_max_ms = 0.0;
+        v->gap_win_over = 0;
+        v->win_frames = 0;
+        v->win_desktop_us = 0;
+        v->win_desktop_max_us = 0;
+        v->win_saver_us = 0;
+        v->win_saver_max_us = 0;
+      }
+    }
+    if (saver_presented) publish_glass_frame(v, texture, subresource);
     gst_d3d11_device_unlock(v->gst_device);
+    QueryPerformanceCounter(&after);
+    if (frequency.QuadPart > 0) {
+      unsigned long long wait =
+          (unsigned long long)((locked.QuadPart - before.QuadPart) * 1000000 /
+                               frequency.QuadPart);
+      unsigned long long drawn =
+          (unsigned long long)((after.QuadPart - locked.QuadPart) * 1000000 /
+                               frequency.QuadPart);
+      if (wait > v->lock_wait_max_us) v->lock_wait_max_us = wait;
+      if (drawn > v->present_max_us) v->present_max_us = drawn;
+      if (v->last_present_us > 0) {
+        double gap = (double)(after.QuadPart - v->last_present_us) * 1000.0 /
+                     (double)frequency.QuadPart;
+        double nominal = 1000.0 / 60.0;
+        double fps = video_slot_fps(v, v->active);
+        if (fps > 1.0) nominal = 1000.0 / fps;
+        v->gap_sum_ms += gap;
+        v->gap_count++;
+        if (gap > v->gap_max_ms) v->gap_max_ms = gap;
+        if (gap > v->gap_win_max_ms) v->gap_win_max_ms = gap;
+        if (gap > nominal * 1.8 && gap > 12.0) {
+          v->gap_over++;
+          v->gap_win_over++;
+        }
+      }
+      v->last_present_us = after.QuadPart;
+    }
     g_atomic_int_inc(&v->presented);
     if (saver_presented) g_atomic_int_inc(&v->saver_frames);
   }
@@ -701,6 +1295,7 @@ int video_open(Video *v, int slot, const char *path, int align,
   if (error && error_cap > 0) error[0] = '\0';
   if (!v || !v->pipeline || slot < 0 || slot >= VIDEO_SLOTS || !path)
     return 0;
+  pace_drain(v);
   Slot *s = &v->slots[slot];
   release_slot(s);
 
@@ -816,23 +1411,64 @@ int video_open(Video *v, int slot, const char *path, int align,
 
 void video_close(Video *v, int slot) {
   if (!v || slot < 0 || slot >= VIDEO_SLOTS) return;
+  pace_drain(v);
   release_slot(&v->slots[slot]);
 }
 
 void video_free(Video *v) {
   if (!v) return;
+  /* The pace worker must not touch the pipeline after this. */
+  if (v->pace_thread) {
+    EnterCriticalSection(&v->pace_lock);
+    v->pace_quit = 1;
+    WakeConditionVariable(&v->pace_wake);
+    LeaveCriticalSection(&v->pace_lock);
+    WaitForSingleObject(v->pace_thread, 5000);
+    CloseHandle(v->pace_thread);
+    v->pace_thread = NULL;
+    DeleteCriticalSection(&v->pace_lock);
+  }
   /* Stop the whole graph before unlinking individual branches. Otherwise an
    * active source can be waiting on a blocked compositor while teardown
    * waits for the source, deadlocking the host thread at shutdown. This also
    * ends the streaming thread before the swap chains go away. */
   if (v->pipeline) gst_element_set_state(v->pipeline, GST_STATE_NULL);
+  /* The readback worker maps the staging texture; it has to be gone before the
+   * textures are released. Slots first, because that is what stops the
+   * streaming thread that queues the copies. */
   for (int i = 0; i < VIDEO_SLOTS; i++) release_slot(&v->slots[i]);
+  glass_readback_stop(v);
+  if (v->glass_gpu) {
+    glass_gpu_destroy(v->glass_gpu);
+    v->glass_gpu = NULL;
+  }
+  if (v->saver) overlay_clock_gpu_active(v->saver, 0);
   release_presenter(v);
+  free(v->glass_pixels);
+  v->glass_pixels = NULL;
+  v->glass_capacity = 0;
   if (v->pipeline) {
     gst_object_unref(v->pipeline);
   }
   for (int i = 0; i < VIDEO_SLOTS; i++) g_mutex_clear(&v->slots[i].lock);
   free(v);
+}
+
+/* Detaches or restores the host's own composition visual on the saver window.
+ *
+ * A DirectComposition visual is composited above the window's own content, so
+ * while a mirroring child draws into that window its picture can be covered by
+ * the wallpaper frame the host attached there. The host has nothing to show
+ * behind a media surface anyway, so the visual is detached while one is up. */
+void video_saver_suspend(Video *v, int suspend) {
+  if (!v || !v->composition || !v->saver_visual) return;
+  suspend = suspend ? 1 : 0;
+  if (v->saver_suspended == suspend) return;
+  v->saver_suspended = suspend;
+  HRESULT hr = v->saver_visual->lpVtbl->SetContent(
+      v->saver_visual,
+      suspend ? NULL : (IUnknown *)v->saver_chain);
+  if (SUCCEEDED(hr)) v->composition->lpVtbl->Commit(v->composition);
 }
 
 void video_set_alpha(Video *v, int slot, double alpha) {
@@ -856,23 +1492,111 @@ int video_active(const Video *v) { return v ? v->active : 0; }
 static void end_stepping(Video *v) {
   if (!v || !v->pipeline || !v->stepping) return;
   v->stepping = 0;
+  /* A step of zero is the documented way to finish a step sequence: "A 0
+   * amount immediately completes and can be used to cancel the current step
+   * and resume normal non-stepping behaviour". A final step of one frame
+   * instead presents one more picture and can leave the sink waiting for a
+   * step that never comes, which reads as a saver frozen on that frame with
+   * the pipeline in PLAYING. */
   gst_element_send_event(
       v->pipeline,
-      gst_event_new_step(GST_FORMAT_BUFFERS, 1, 1.0, FALSE, FALSE));
+      gst_event_new_step(GST_FORMAT_BUFFERS, 0, 1.0, TRUE, FALSE));
+}
+
+/* Runs on the pace worker only. */
+static void pace_apply(Video *v, int state, int step) {
+  if (!v || !v->pipeline) return;
+  if (step > 0) {
+    if (GST_STATE(v->pipeline) != GST_STATE_PAUSED) {
+      end_stepping(v);
+      if (gst_element_set_state(v->pipeline, GST_STATE_PAUSED) ==
+          GST_STATE_CHANGE_FAILURE)
+        return;
+      /* The step event needs the sink in PAUSED; without waiting the event is
+       * simply dropped, which used to leave the saver frozen mid-ramp. */
+      gst_element_get_state(v->pipeline, NULL, NULL, 120 * GST_MSECOND);
+    }
+    if (gst_element_send_event(
+            v->pipeline,
+            gst_event_new_step(GST_FORMAT_BUFFERS, (guint)step, 1.0, TRUE,
+                               FALSE)))
+      v->stepping = 1;
+    return;
+  }
+  if (state == 0) return;
+  end_stepping(v);
+  gst_element_set_state(v->pipeline, (GstState)state);
+}
+
+static DWORD WINAPI pace_worker(void *parameter) {
+  Video *v = (Video *)parameter;
+  EnterCriticalSection(&v->pace_lock);
+  for (;;) {
+    while (!v->pace_quit && v->pace_state == 0 && v->pace_step <= 0)
+      SleepConditionVariableCS(&v->pace_wake, &v->pace_lock, INFINITE);
+    if (v->pace_quit) break;
+    int state = v->pace_state;
+    int step = v->pace_step;
+    v->pace_state = 0;
+    v->pace_step = 0;
+    v->pace_busy = 1;
+    LeaveCriticalSection(&v->pace_lock);
+    /* A newer explicit play/pause request must not be discarded when a step
+     * was queued before the worker woke up. Applying the stale step instead
+     * leaves the graph waiting for another step after the host has switched
+     * to continuous playback. */
+    pace_apply(v, state, state ? 0 : step);
+    EnterCriticalSection(&v->pace_lock);
+    v->pace_busy = 0;
+    v->pace_done++;
+    WakeAllConditionVariable(&v->pace_settle);
+  }
+  LeaveCriticalSection(&v->pace_lock);
+  return 0;
+}
+
+static int pace_start(Video *v) {
+  if (v->pace_thread) return 1;
+  InitializeCriticalSection(&v->pace_lock);
+  InitializeConditionVariable(&v->pace_wake);
+  InitializeConditionVariable(&v->pace_settle);
+  v->pace_thread = CreateThread(NULL, 0, pace_worker, v, 0, NULL);
+  return v->pace_thread != NULL;
+}
+
+/* Waits until the worker is idle. Used before a direct state change (open,
+ * seek, close), never on a path the window thread takes every tick. */
+static void pace_drain(Video *v) {
+  if (!v || !v->pace_thread) return;
+  EnterCriticalSection(&v->pace_lock);
+  while (v->pace_busy || v->pace_state != 0 || v->pace_step > 0)
+    SleepConditionVariableCS(&v->pace_settle, &v->pace_lock, INFINITE);
+  LeaveCriticalSection(&v->pace_lock);
+}
+
+static void pace_request(Video *v, int state, int step) {
+  if (!v || !v->pipeline || !pace_start(v)) return;
+  EnterCriticalSection(&v->pace_lock);
+  if (step > 0)
+    v->pace_step += step;
+  else {
+    v->pace_state = state;
+    v->pace_step = 0;
+  }
+  WakeConditionVariable(&v->pace_wake);
+  LeaveCriticalSection(&v->pace_lock);
 }
 
 int video_play(Video *v) {
   if (!v || !v->pipeline) return 0;
-  end_stepping(v);
-  return gst_element_set_state(v->pipeline, GST_STATE_PLAYING) !=
-         GST_STATE_CHANGE_FAILURE;
+  pace_request(v, GST_STATE_PLAYING, 0);
+  return 1;
 }
 
 int video_pause(Video *v) {
   if (!v || !v->pipeline) return 0;
-  end_stepping(v);
-  return gst_element_set_state(v->pipeline, GST_STATE_PAUSED) !=
-         GST_STATE_CHANGE_FAILURE;
+  pace_request(v, GST_STATE_PAUSED, 0);
+  return 1;
 }
 
 /* Playback speed is left at 1.0 on purpose. An instant-rate seek into this
@@ -893,20 +1617,8 @@ int video_set_rate(Video *v, double rate) {
 int video_step(Video *v, int frames) {
   if (!v || !v->pipeline) return 0;
   if (frames <= 0) frames = 1;
-  if (GST_STATE(v->pipeline) != GST_STATE_PAUSED) {
-    if (gst_element_set_state(v->pipeline, GST_STATE_PAUSED) ==
-        GST_STATE_CHANGE_FAILURE)
-      return 0;
-    if (GST_STATE(v->pipeline) != GST_STATE_PAUSED) return 0;
-  }
-  if (gst_element_send_event(
-          v->pipeline,
-          gst_event_new_step(GST_FORMAT_BUFFERS, (guint)frames, 1.0, TRUE,
-                             FALSE))) {
-    v->stepping = 1;
-    return 1;
-  }
-  return 0;
+  pace_request(v, 0, frames);
+  return 1;
 }
 
 double video_slot_frame_ms(const Video *v, int slot) {
@@ -951,6 +1663,7 @@ double video_duration_ms(const Video *v) {
 
 int video_seek_ms(Video *v, double ms) {
   if (!v || !v->pipeline) return 0;
+  pace_drain(v);
   return gst_element_seek_simple(
              v->pipeline, GST_FORMAT_TIME,
              GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_ACCURATE,
@@ -1053,7 +1766,10 @@ void video_stats(const Video *v, char *out, int cap) {
   snprintf(out, cap,
            "active=%d probe=%.1f query=%d pos=%.1f duration_ok=%d duration="
            "%.1f state=%d fps=%.2f frames=%llu presented=%d saver=%d surface="
-           "%dx%d present_error=%s",
+           "%dx%d glass=%d/%llu/%llu/%llu drop=%d/%d/%d clock=%llu/%llu/%llu "
+           "clock_direct=%llu clock_error=%s sync=%llu/%.2f/%.2f/%llu lock_wait_us=%llu "
+           "present_us=%llu win=%llu/%.2f/%llu/%.2f/%llu present_error=%s "
+           "gwin=%.2f/%llu",
            active, probe, query_ok ? 1 : 0,
            position > 0 ? (double)position / GST_MSECOND : -1.0,
            duration_ok ? 1 : 0,
@@ -1061,7 +1777,22 @@ void video_stats(const Video *v, char *out, int cap) {
            v->pipeline ? (int)GST_STATE(v->pipeline) : -1, fps, frames,
            g_atomic_int_get(&v->presented),
            g_atomic_int_get(&v->saver_frames), v->width, v->height,
-           v->present_error[0] ? v->present_error : "none");
+           v->glass_path, v->glass_readbacks, v->glass_skipped,
+           v->glass_map_stalls, g_atomic_int_get(&v->drop_memory),
+           g_atomic_int_get(&v->drop_presenter),
+           g_atomic_int_get(&v->drop_texture), v->clock_draws, v->clock_glyphs,
+           v->clock_micros, v->clock_direct_frames,
+           v->clock_error[0] ? v->clock_error : "none",
+           v->gap_count, v->gap_count ? v->gap_sum_ms / (double)v->gap_count : 0.0,
+           v->gap_max_ms, v->gap_over, v->lock_wait_max_us, v->present_max_us,
+           v->last_win_frames,
+           v->last_win_desktop_us / 1000.0,
+           v->last_win_desktop_max_us,
+           v->last_win_saver_us / 1000.0,
+           v->last_win_saver_max_us,
+           v->present_error[0] ? v->present_error : "none",
+           v->last_win_gap_max_ms, v->last_win_gap_over);
+
 }
 
 const char *video_error(Video *v) { return v ? v->error : ""; }

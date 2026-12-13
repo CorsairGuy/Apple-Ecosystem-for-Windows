@@ -28,6 +28,10 @@ struct Viewer {
     child: Option<Child>,
     /// NAL length field declared by this sender's avcC/hvcC.
     nal_length_size: usize,
+    /// Fingerprint of the last parameter sets, so a repeated config is told
+    /// apart from a reconfiguration. macOS sends both, and only one of them
+    /// changes the frame size.
+    config_signature: u64,
 }
 
 impl Viewer {
@@ -59,6 +63,7 @@ impl Viewer {
                     input,
                     child: Some(child),
                     nal_length_size: 4,
+                    config_signature: 0,
                 }
             }
             Err(error) => {
@@ -68,6 +73,7 @@ impl Viewer {
                     input: None,
                     child: None,
                     nal_length_size: 4,
+                    config_signature: 0,
                 }
             }
         }
@@ -123,7 +129,14 @@ impl VideoSink for Viewer {
         } else {
             tracing::warn!(?codec, len = record.len(), "mirroring config not parsed");
         }
+        let signature = record.iter().fold(1469598103934665603u64, |hash, byte| {
+            (hash ^ u64::from(*byte)).wrapping_mul(1099511628211)
+        });
+        let repeat = signature == self.config_signature;
+        self.config_signature = signature;
+        tracing::info!(repeat, "mirroring parameter sets");
         let Some(data) = mirror::parameter_sets(codec, record) else {
+            tracing::warn!(?codec, "mirroring parameter sets not extracted");
             return;
         };
         let tag = match codec {

@@ -1,0 +1,17 @@
+[package]
+name = "discovery"
+description = "AirPlay service discovery and device catalogue."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/CorsairGuy/AirPlay"
+publish = false
+
+[dependencies]
+anyhow = { version = "1" }
+coordinator = { path = "../coordinator" }
+mdns = { path = "../../crates/mdns" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "time", "signal", "sync"] }
+uuid = { version = "1", features = ["v4", "v5"] }
+

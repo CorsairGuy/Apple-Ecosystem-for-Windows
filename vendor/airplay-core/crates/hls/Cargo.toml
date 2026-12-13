@@ -1,0 +1,24 @@
+[package]
+name = "hls"
+description = "Ограниченная загрузка и воспроизведение HLS VOD в подключаемый видеовыход."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/CorsairGuy/AirPlay"
+publish = false
+
+
+[dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+thiserror = { version = "2" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "time", "signal", "sync"] }
+tracing = { version = "0.1" }
+clock = { path = "../clock" }
+audio = { path = "../audio" }
+codec = { path = "../codec", optional = true }
+ffmpeg-next = { version = "9", default-features = false, optional = true, features = ["codec", "format"] }
+video = { path = "../video", optional = true }
+
+[features]
+ffmpeg = ["dep:ffmpeg-next", "dep:codec", "dep:video", "video/ffmpeg"]

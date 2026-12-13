@@ -146,7 +146,7 @@ the enclosing `pacibsp`):
 | function | role | callers | Spec reads | writes the 0x258 | status |
 |---|---|---|---|---|---|
 | `0x18c0f4d44` | wrapper: `memcpy(sp+8, self+0x20, 0x258)` `0x18c0f4da8`, `mov x20,sp+8` `0x18c0f4dac`, then `bl 0x18c0f4e68` | none found (indirect/vtable) | — | copy only | CONFIRMED-ADDRESS |
-| `0x18c0f66a8` | constructor of the holder class: alloc `0x18c0f67bc`, `stp x22,x25,[x0,#0x10]` `0x18c0f67c4`, `memcpy(x0+0x20, self, 0x258)` `0x18c0f67c8`–`0x18c0f67d4`, `str x21,[x0,#0x278]` `0x18c0f67d8` | tail `B` at `0x18c0fb294` | none (copies an existing 0x258 value passed as swiftself `x20`→`x24`) | `+0x20` of a new object | CONFIRMED-ADDRESS |
+| `0x18c0f66a8` | constructor of the holder class: alloc `0x18c0f67bc` with metadata `x0 = 0x1e2e58388` (see §2b.2), `stp x22,x25,[x0,#0x10]` `0x18c0f67c4`, `memcpy(x0+0x20, self, 0x258)` `0x18c0f67c8`–`0x18c0f67d4`, `str x21,[x0,#0x278]` `0x18c0f67d8` | tail `B` at `0x18c0fb294` | none (copies an existing 0x258 value passed as swiftself `x20`→`x24`) | `+0x20` of a new object | CONFIRMED-ADDRESS |
 | `0x18c1d4d68` | sret builder returning 0x258 by value (`mov x19,x8` `0x18c1d4db0`); writes `+0x180…+0x248` (`0x18c1d5b28`–`0x18c1d5b6c`) and bytes at `+0x20` | only `0x18c1d4704` (inside `0x18c1d409c`) | none in 1500 instrs | sret at `x19+0x3a0`, copied 3× at `0x18c1d4718/4740/4750` | CONFIRMED-ADDRESS (shape); source args UNKNOWN |
 | `0x18c0f5d98` | method whose swiftself is a 0x258-shaped value; reads `+0x08…+0x160`, applies clamp helper `0x18c0f4c74` at `0x18c0f5e70/6138/6440`; no `setInput`, no call to `0x18c0f4e68/0x18c0f4d44` | `0x18c257864`, tail `B 0x18c0f66a4` | reads its own fields | — | PARTIAL (shape mismatch: `+0x28/+0x38/+0x148` vs builder `+0x30/+0x140`) |
 | `0x18c2317c8` | outlined `mov w2,#0x258; b 0x1900cc430` tail block (owner function ends at `0x18c2317c4`) | none found | — | helper only | CONFIRMED-ADDRESS |
@@ -166,6 +166,7 @@ Decisive negative results:
   has no `__swift5_type_metadata` and no data-section references to
   `0x18c0f4d44`/`0x18c0f4e68` (scanned all sections for 32-bit relative and
   absolute references — zero hits), so its descriptor is not reachable here.
+  The constructor's metadata constant is checked directly in §2b.2.
 
 ### 2b.1 Text: 0x18c105c0c is a different structure
 
@@ -189,6 +190,60 @@ Status: **CONFIRMED-ADDRESS** that text converts into `Parameters` (0x858)
 through a separate function; the later 0x858 → 0x258 step is **UNKNOWN**
 (no site in `__text` was found that reads `Parameters` offsets `+0x168`,
 `+0x1e8` or `+0x3e0` and writes a 0x258 copy).
+
+### 2b.2 The constructor metadata constant `0x1e2e58388`
+
+Probe of the allocation in `0x18c0f66a8` (§2b row 2):
+
+```
+0x18c0f67ac  adrp x0, 0x1e2e58000
+0x18c0f67b0  add  x0, x0, #0x388      ; x0 = 0x1e2e58388
+0x18c0f67b4  add  x1, x28, x27       ; required size
+0x18c0f67b8  orr  x2, x8, #0x7        ; alignment mask
+0x18c0f67bc  bl   0x1900ccb00
+```
+
+`0x1900ccb00` is a cache stub (`br x16`) to **`0x181c78a28` = `_swift_allocObject`**
+in `libswiftCore` (`ipsw dyld a2s`). By the runtime contract the first argument
+is the **class metadata pointer**, so `0x1e2e58388` is the metadata argument
+of the holder's class. Status: **CONFIRMED-ADDRESS** (decoded `adrp`/`add`,
+stub chain, symbol).
+
+The address is in `DesignLibrary.__AUTH_CONST.__const` (section vmaddr
+`0x1e2e424e8`, offset `0x15ea0` into it). Its bytes — identical in the extracted
+image and in the cache dump — are:
+
+| offset | value |
+|---|---|
+| `+0x00` | `0x0000000000000400` |
+| `+0x08` | `0x0000000000000010` |
+| `+0x10` | `0x0000000018c339150` |
+| `+0x18` | `0x0000000018c2318b8` |
+| `+0x20` | `0x0000000000000000` |
+
+This is **not** a class-metadata header. A Swift `TargetClassMetadata` starts
+with `isa` and `superclass` pointers, then two cache words, then a 32-bit
+relative pointer to the class descriptor at `+0x20`; here `+0x00`/`+0x08` hold
+small fixup-like values (`0x400`, `0x10`, which the cache dump renders as
+`0x180000400`/`0x180000010` — neither is a class-metadata object), and the
+descriptor slot `+0x20` is **zero**. The surrounding region is a repeating
+`0x28`-byte record table (`{0, 0x400, 0x10, ptr, ptr}` at `0x1e2e58380`,
+`0x1e2e583a8`, `0x1e2e583d0`, …) and several of its pointers resolve to runtime
+code:
+`0x181c7dffc = _swift_cvw_initializeBufferWithCopyOfBuffer`,
+`0x18c0be3e4 = ___swift_noop_void_return`,
+`0x18c2318b8 = ___swift_closure_destructor.49`.
+
+**Result:** the allocation site says "class metadata", but the object at
+`0x1e2e58388` has no readable `isa`/descriptor, so **the type name is not
+recoverable statically from this address** — there is no `_TtC…`/`$s…` class
+descriptor to resolve and no name string at the nominal pointer. Status:
+**UNKNOWN (name)** with **CONFIRMED-ADDRESS (role)**. This refines, not
+contradicts, the earlier "type not declared in the image" finding: the
+constant is the metadata argument, but its descriptor link is absent from the
+static image, so only a runtime read of `isa → metadata+0x40 → descriptor+8`
+(as in `GLASS-RUNTIME-CAPTURE.md`) can name it. Do not label this address a
+`Parameters` or a 0x258 descriptor.
 
 ## 3. ControlClearSpec constants: what is proved
 

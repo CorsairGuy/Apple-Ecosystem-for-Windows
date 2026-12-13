@@ -1,0 +1,18 @@
+[package]
+name = "pair"
+description = "HAP pairing в обе стороны: pair-setup, pair-verify, transient, PIN, хранилище ключей."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/CorsairGuy/AirPlay"
+publish = false
+
+[dependencies]
+crypto = { path = "../crypto" }
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+sha2 = { version = "0.10" }
+rand = { version = "0.8" }
+thiserror = { version = "2" }
+

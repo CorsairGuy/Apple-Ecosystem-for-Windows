@@ -1,0 +1,41 @@
+[package]
+name = "sessions"
+description = "AirPlay session handling: RTSP, pairing and receiver transport."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/CorsairGuy/AirPlay"
+publish = false
+
+[features]
+default = []
+mirroring = ["dep:mirror", "media/mirroring"]
+hls = ["media/hls"]
+
+[dependencies]
+anyhow = { version = "1" }
+audio_stream = { path = "../../crates/audio_stream" }
+clock = { path = "../../crates/clock" }
+coordinator = { path = "../coordinator" }
+crypto = { path = "../../crates/crypto" }
+device = { path = "../../crates/device" }
+identity = { path = "../identity" }
+mdns = { path = "../../crates/mdns" }
+media = { path = "../media" }
+mirror = { path = "../../crates/mirror", optional = true }
+mrp = { path = "../../crates/mrp" }
+hex = { version = "0.4" }
+pair = { path = "../../crates/pair" }
+remote = { path = "../remote" }
+rtsp = { path = "../../crates/rtsp" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "time", "signal", "sync"] }
+timesync = { path = "../timesync" }
+tracing = { version = "0.1" }
+uuid = { version = "1", features = ["v4", "v5"] }
+
+[dev-dependencies]
+audio = { path = "../../crates/audio" }
+plist = { version = "1.7" }
+rtp = { path = "../../crates/rtp" }
+

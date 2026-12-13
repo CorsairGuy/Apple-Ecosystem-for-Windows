@@ -1,0 +1,10 @@
+[package]
+name = "ipc"
+description = "Локальный API демона для подкоманд airplay, приложения и платформенных хуков."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/CorsairGuy/AirPlay"
+publish = false
+

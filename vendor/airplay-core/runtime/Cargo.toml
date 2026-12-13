@@ -1,0 +1,45 @@
+[package]
+name = "runtime"
+description = "AirPlay service composition and instance lifecycle."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/CorsairGuy/AirPlay"
+publish = false
+
+[features]
+default = []
+mirroring = ["dep:mirror", "media/mirroring", "sessions/mirroring"]
+hls = ["media/hls", "sessions/hls"]
+
+[dependencies]
+anyhow = { version = "1" }
+audio_stream = { path = "../crates/audio_stream" }
+clock = { path = "../crates/clock" }
+coordinator = { path = "../services/coordinator" }
+device = { path = "../crates/device" }
+discovery = { path = "../services/discovery" }
+identity = { path = "../services/identity" }
+media = { path = "../services/media" }
+mdns = { path = "../crates/mdns" }
+mirror = { path = "../crates/mirror", optional = true }
+mrp = { path = "../crates/mrp" }
+hex = { version = "0.4" }
+rand = { version = "0.8" }
+remote = { path = "../services/remote" }
+sessions = { path = "../services/sessions" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "time", "signal", "sync"] }
+timesync = { path = "../services/timesync" }
+tracing = { version = "0.1" }
+uuid = { version = "1", features = ["v4", "v5"] }
+
+[dev-dependencies]
+audio = { path = "../crates/audio" }
+crypto = { path = "../crates/crypto" }
+pair = { path = "../crates/pair" }
+plist = { version = "1.7" }
+rtsp = { path = "../crates/rtsp" }
+rtp = { path = "../crates/rtp" }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+

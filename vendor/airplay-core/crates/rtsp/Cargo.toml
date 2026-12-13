@@ -1,0 +1,14 @@
+[package]
+name = "rtsp"
+description = "RTSP/HTTP 1.1 без ввода-вывода: кодек, сервер, клиент, reverse HTTP, event-канал."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/CorsairGuy/AirPlay"
+publish = false
+
+[dependencies]
+plist = { version = "1.7" }
+thiserror = { version = "2" }
+

@@ -1,0 +1,14 @@
+[package]
+name = "mdns"
+description = "Bonjour: объявление и поиск _airplay._tcp и _raop._tcp, TXT-записи."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/CorsairGuy/AirPlay"
+publish = false
+
+[dependencies]
+mdns-sd = { version = "0.21" }
+thiserror = { version = "2" }
+

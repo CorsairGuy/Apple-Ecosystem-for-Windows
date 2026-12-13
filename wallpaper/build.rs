@@ -28,6 +28,16 @@ fn main() {
     println!("cargo:rerun-if-changed=native/still.c");
     println!("cargo:rerun-if-changed=native/http.c");
     println!("cargo:rerun-if-changed=native/overlay.c");
+    println!("cargo:rerun-if-changed=native/glass_gpu.c");
+    println!("cargo:rerun-if-changed=native/glass_gpu.h");
+    println!("cargo:rerun-if-changed=../glass/include/glass.h");
+    println!("cargo:rerun-if-changed=../glass/src/glass.c");
+    println!("cargo:rerun-if-changed=../glass/src/glass_ios_metrics.c");
+    println!("cargo:rerun-if-changed=../glass/include/glass_ios_metrics.h");
+    println!("cargo:rerun-if-changed=../glass/src/glass_cpu.c");
+    println!("cargo:rerun-if-changed=../glass/src/glass_win32.c");
+    println!("cargo:rerun-if-changed=native/clock-outline.h");
+    println!("cargo:rerun-if-changed=native/clock-union.h");
     println!("cargo:rerun-if-changed=native/overlay.h");
     println!("cargo:rerun-if-env-changed=PKG_CONFIG_PATH");
 
@@ -62,8 +72,11 @@ fn main() {
 
     let mut build = cc::Build::new();
     build
-        .files(["native/video.c", "native/still.c", "native/http.c", "native/overlay.c"])
+        .files(["native/video.c", "native/still.c", "native/http.c", "native/overlay.c",
+                "native/glass_gpu.c", "../glass/src/glass.c", "../glass/src/glass_ios_metrics.c", "../glass/src/glass_cpu.c",
+                "../glass/src/glass_win32.c"])
         .include("native")
+        .include("../glass/include")
         .warnings(false)
         // The D3D11 helpers are marked unstable in the GStreamer headers; the
         // device and memory pools this file uses have been stable in practice

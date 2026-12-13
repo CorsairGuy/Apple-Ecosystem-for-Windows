@@ -1,0 +1,24 @@
+[package]
+name = "identity"
+description = "AirPlay identities, pairing records and authorization."
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/CorsairGuy/AirPlay"
+publish = false
+
+[dependencies]
+anyhow = { version = "1" }
+pair = { path = "../../crates/pair" }
+mrp = { path = "../../crates/mrp" }
+media = { path = "../media" }
+rand = { version = "0.8" }
+sha2 = { version = "0.10" }
+hex = { version = "0.4" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "time", "signal", "sync"] }
+tracing = { version = "0.1" }
+rtsp = { path = "../../crates/rtsp" }
+uuid = { version = "1", features = ["v4", "v5"] }
+libc = "0.2"
+

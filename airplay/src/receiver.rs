@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use media::control::{Command, Remote};
 use runtime::lifecycle::receiver as serve;
 
 use super::now_playing::NowPlaying;
@@ -63,6 +64,10 @@ pub struct AirplayHandle {
     runtime: tokio::runtime::Runtime,
     receiver: Option<runtime::AirPlay>,
     now_playing: Arc<NowPlaying>,
+    /// Play/pause/next/seek to the sender. The fullscreen player inside the
+    /// shared surface writes its actions to a file; the receiver forwards them
+    /// here, so the picture and the transport share one window.
+    remote: Remote,
 }
 
 impl AirplayHandle {
@@ -85,6 +90,7 @@ impl AirplayHandle {
         let now_playing = Arc::new(NowPlaying::new(crate::now_playing::overlay_directory(
             &config.state_dir,
         )));
+        let remote = Remote::new();
         let options = serve::Options {
             name: config.name.clone(),
             port: config.port,
@@ -115,7 +121,7 @@ impl AirplayHandle {
             photo: Some(Arc::new(PhotoSink::new(photo_viewer))),
             profile: None,
             ownership: Default::default(),
-            remote: Default::default(),
+            remote: remote.clone(),
             mrp: serve::Mrp::Off,
             events: now_playing.clone(),
             volume_range_db: 30.0,
@@ -151,6 +157,7 @@ impl AirplayHandle {
             runtime,
             receiver: Some(receiver),
             now_playing,
+            remote,
         })
     }
 
@@ -159,6 +166,31 @@ impl AirplayHandle {
             .as_ref()
             .map(|receiver| receiver.receiver().port())
             .unwrap_or(0)
+    }
+
+    /// Sends a transport action from the shared surface's music player.
+    /// `false` when no sender has an audio session, so the UI can say so.
+    pub fn send_music(&self, action: &str) -> bool {
+        let command = match action.trim() {
+            "playpause" => Command::PlayPause,
+            "play" => Command::Play,
+            "pause" => Command::Pause,
+            "next" => Command::Next,
+            "previous" => Command::Previous,
+            other => {
+                let Some(seconds) = other.strip_prefix("seek ") else {
+                    return false;
+                };
+                let Ok(seconds) = seconds.trim().parse::<f64>() else {
+                    return false;
+                };
+                if !seconds.is_finite() || seconds < 0.0 {
+                    return false;
+                }
+                Command::Seek(seconds)
+            }
+        };
+        self.remote.send(command)
     }
 
     pub fn stop(&mut self) {

@@ -30,6 +30,11 @@ void video_free(Video *v);
 /* Records that the saver window is on screen. The frame feed does not depend on
  * it: the saver surface is kept current while hidden. */
 void video_saver_enabled(Video *v, int enabled);
+/* Detaches (1) or restores (0) the host's own composition visual on the saver
+ * window. A media child draws into that window; a DirectComposition visual is
+ * composed above the window's own content, so it has to be out of the way
+ * while the child owns the screen. */
+void video_saver_suspend(Video *v, int suspend);
 /* True once the saver surface has presented a frame, so showing its window
  * cannot reveal an empty surface. */
 int video_saver_ready(const Video *v);
