@@ -1620,7 +1620,7 @@ static void paint(Overlay *o) {
    * three times per tick and was thrown away every tick. */
   int music_screen = o->context == OVERLAY_MUSIC;
   int card = o->settings.music && o->music.title[0] && !o->music_hidden;
-  int date_text = o->context == OVERLAY_SAVER && o->settings.date;
+  int date_text = o->context == OVERLAY_SAVER && !o->gpu_clock && o->settings.date;
   int layer_used = music_screen || card || date_text || !o->gpu_clock;
   /* Each glass recipe is frosted for one consumer: the digits, the player's
    * controls and the now-playing panel. A recipe nobody draws must not build
@@ -1717,12 +1717,10 @@ static void paint(Overlay *o) {
   if (o->context == OVERLAY_MUSIC) {
     draw_music_screen(o, g, (GpImage *)frame);
   } else {
-    /* Card first, then the date/time: information stays legible if a small
-     * surface makes the card and clock overlap. The clock runs even when the
-     * layer is empty: that call is what lays out the digits and records them
-     * for the video thread. */
     if (card) draw_music(o, g);
-    draw_clock(o, g, now);
+    /* The saver video already draws its entire face, including the choice
+     * to show just the digit glyphs. Do not add a separate date above it. */
+    if (!o->gpu_clock) draw_clock(o, g, now);
   }
   glass_clock_backdrop = NULL;
   glass_ui_backdrop = NULL;
