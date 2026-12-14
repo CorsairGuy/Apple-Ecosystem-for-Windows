@@ -13,7 +13,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use wallpaper_core::control::ControlCommand;
-use wallpaper_core::engine::{Command, Engine, EngineConfig, Event, HostState, Layer, SAVER_EASE_MS};
+use wallpaper_core::engine::{Command, Engine, EngineConfig, Event, HostState, Layer};
 
 /// Registers the bundled faces the clock is set in: Clock Digits, the
 /// hand-drawn face the digits have always been drawn with, and Inter for the
@@ -298,143 +298,6 @@ enum Pace {
     Play,
     /// Keep the last painted frame on screen.
     Still,
-    /// Present one more decoded frame now.
-    Advance,
-    /// Fallback (no frame stepping): play inside the duty-cycle window.
-    Duty(bool),
-}
-
-/// Smooth motion for the saver transition.
-///
-/// The pipeline cannot re-time itself: an instant-rate seek stops it from
-/// presenting frames, which looked like a hang and made the clip jump to a
-/// later keyframe. Slow motion is built from whole frames instead: the
-/// pipeline stays paused, and one frame at a time is painted on a cadence that
-/// follows the eased speed. Pausing for a slice of every window (the previous
-/// approach) produced uneven steps, and its ease always ran towards full speed,
-/// so leaving the saver ended in an abrupt pause.
-///
-/// The ease belongs to the host, not to the core: the saver layer changes
-/// instantly and the picture settles on the layer that is already visible.
-struct Ease {
-    rate: f64,
-    target: f64,
-    ease: Option<(Instant, f64)>,
-    cycle_start: Instant,
-    /// False once the sink refused a frame step: slow motion falls back to
-    /// playing a slice of every window, which still moves but less evenly.
-    step_ok: bool,
-}
-
-/// Used to space single-frame steps only until the stream reports its own
-/// rate: a 240 fps clip steps eight times more often than a 30 fps one.
-const DEFAULT_STEP_FPS: f64 = 30.0;
-
-impl Ease {
-    fn new() -> Ease {
-        Ease {
-            rate: 1.0,
-            target: 1.0,
-            ease: None,
-            cycle_start: Instant::now(),
-            step_ok: true,
-        }
-    }
-
-    /// Ease from the current speed towards `target` (0.0 still, 1.0 full).
-    fn ease_to(&mut self, target: f64) {
-        if (self.rate - target).abs() < 0.002 {
-            self.rate = target;
-            self.ease = None;
-            return;
-        }
-        self.ease = Some((Instant::now(), self.rate));
-        self.target = target;
-    }
-
-    /// Start the step interval now, so the frame painted at a layer change is
-    /// not immediately followed by another step.
-    fn prime(&mut self) {
-        self.cycle_start = Instant::now();
-    }
-
-    fn rate(&self) -> f64 {
-        self.rate
-    }
-
-    fn set_step_ok(&mut self, ok: bool) {
-        self.step_ok = ok;
-    }
-
-    fn play(&mut self) {
-        self.ease = None;
-        self.rate = 1.0;
-        self.target = 1.0;
-    }
-
-    /// The core asked for playback. A ramp towards full speed that a layer
-    /// change just started is kept; only a plain start jumps to 1.0.
-    fn resume(&mut self) {
-        if self.ease.is_some() && self.target >= 0.99 {
-            return;
-        }
-        self.play();
-    }
-
-    fn hold(&mut self) {
-        self.ease = None;
-        self.rate = 0.0;
-        self.target = 0.0;
-    }
-
-    /// The action for this moment. Full speed plays the pipeline; slower
-    /// speeds pause it and step one frame per interval, so the picture moves
-    /// evenly instead of in duty-cycle bursts.
-    fn step(&mut self, now: Instant, fps: f64) -> Pace {
-        if let Some((start, from)) = self.ease {
-            let t = (now.saturating_duration_since(start).as_secs_f64() * 1000.0
-                / SAVER_EASE_MS)
-                .clamp(0.0, 1.0);
-            let eased = t * t * (3.0 - 2.0 * t);
-            self.rate = from + (self.target - from) * eased;
-            if t >= 1.0 {
-                self.ease = None;
-                self.rate = self.target;
-            }
-        }
-        let rate = self.rate.clamp(0.0, 1.0);
-        if rate >= 0.98 {
-            return Pace::Play;
-        }
-        if !self.step_ok {
-            // The sink cannot step frames. Play a slice of every window
-            // instead, so the picture still slows down and never freezes for
-            // the whole ease while waiting for a frame that never comes.
-            const WINDOW_MS: f64 = 120.0;
-            let play_ms = rate * WINDOW_MS;
-            if play_ms < 12.0 {
-                return Pace::Still;
-            }
-            let mut elapsed = now.saturating_duration_since(self.cycle_start).as_secs_f64() * 1000.0;
-            if elapsed >= WINDOW_MS {
-                self.cycle_start = now;
-                elapsed = 0.0;
-            }
-            return Pace::Duty(elapsed < play_ms);
-        }
-        if rate <= 0.01 {
-            return Pace::Still;
-        }
-        let fps = if fps > 1.0 { fps } else { DEFAULT_STEP_FPS };
-        let interval = 1000.0 / (fps * rate);
-        let elapsed = now.saturating_duration_since(self.cycle_start).as_secs_f64() * 1000.0;
-        if elapsed >= interval {
-            self.cycle_start = now;
-            Pace::Advance
-        } else {
-            Pace::Still
-        }
-    }
 }
 
 #[cfg(test)]
@@ -460,45 +323,7 @@ mod tests {
         assert!(stays_after_content(1_500, 1.0, false));
         // A configuration that ignores input never lets this path leave.
         assert!(stays_after_content(10, 300.0, true));
-    }
-
-    /// A 240 fps clip must be stepped eight times more often than a 30 fps one
-    /// for the same eased speed; the old fixed 30 fps cadence ran the ease
-    /// eight times too slowly on Apple's high-frame-rate clips.
-    fn advance_within(fps: f64, after_ms: u64) -> bool {
-        let mut ease = Ease::new();
-        ease.rate = 0.5;
-        ease.target = 0.5;
-        ease.ease = None;
-        ease.step_ok = true;
-        let start = Instant::now();
-        ease.cycle_start = start;
-        matches!(
-            ease.step(start + Duration::from_micros(after_ms * 1000), fps),
-            Pace::Advance
-        )
-    }
-
-    #[test]
-    fn a_240fps_clip_steps_on_its_own_frame_interval() {
-        // Half speed at 240 fps: one step every 8.33 ms.
-        assert!(advance_within(240.0, 9));
-        assert!(!advance_within(240.0, 4));
-        // Half speed at 30 fps: one step every 66.7 ms.
-        assert!(advance_within(30.0, 67));
-        assert!(!advance_within(30.0, 9));
-    }
-
-    /// Full speed always plays the pipeline; a settled ramp holds the frame.
-    #[test]
-    fn full_speed_plays_and_a_finished_ramp_holds() {
-        let mut ease = Ease::new();
-        let now = Instant::now();
-        ease.cycle_start = now;
-        assert!(matches!(ease.step(now, 240.0), Pace::Play));
-        ease.hold();
-        assert!(matches!(ease.step(now, 240.0), Pace::Still));
-    }
+}
 }
 
 struct Surface {
@@ -516,19 +341,12 @@ struct Surface {
     video: Option<Video>,
     still: Option<Still>,
     kind: SurfaceKind,
-    throttle: Ease,
     pace: Option<Pace>,
-    /// First advance of a ramp, with the media position it started from: a
-    /// step that never moves the picture is the sign that stepping does not
-    /// work and the fallback has to take over.
-    step_probe: Option<(Instant, f64)>,
     item: PathBuf,
     position_ms: f64,
     play: bool,
     looping: bool,
     alpha: [f64; 2],
-    /// Frame rate of the clip on this surface, read from the stream.
-    fps: f64,
     still_pair: Option<(PathBuf, PathBuf)>,
     still_weight: f64,
     /// Still pictures painted on the saver window for day packs. Video needs
@@ -574,15 +392,12 @@ impl Surface {
             video,
             still: None,
             kind: SurfaceKind::Video,
-            throttle: Ease::new(),
             pace: None,
-            step_probe: None,
             item: PathBuf::new(),
             position_ms: 0.0,
             play: false,
             looping: true,
             alpha: [1.0, 0.0],
-            fps: 0.0,
             still_pair: None,
             still_weight: 0.0,
             saver_still: None,
@@ -625,10 +440,11 @@ impl Surface {
         play: bool,
         looping: bool,
     ) -> Result<(), String> {
+        let align = !self.item.as_os_str().is_empty() && position_ms <= 0.0;
         let video = self.ensure_video()?;
         video.close(1);
         video.close(0);
-        video.open(0, path, false)?;
+        video.open(0, path, align)?;
         video.set_active(0);
         video.set_loop(looping);
         video.set_alpha(0, 1.0);
@@ -647,11 +463,7 @@ impl Surface {
         self.play = play;
         self.looping = looping;
         self.alpha = [1.0, 0.0];
-        if play {
-            self.throttle.play();
-        } else {
-            self.throttle.hold();
-        }
+        self.pace = Some(if play { Pace::Play } else { Pace::Still });
         Ok(())
     }
 
@@ -867,7 +679,6 @@ struct Host {
     /// desktop-effects calculations until its 2 s animation completes.
     transition_until: Option<Instant>,
     /// When the last pace tick ran.
-    last_tick: Instant,
     /// Last download failure already reported, so a broken clip is not logged
     /// on every retry.
     last_download_log: String,
@@ -974,7 +785,6 @@ impl Host {
             host_ready,
             since_maintain: Instant::now(),
             transition_until: None,
-            last_tick: Instant::now(),
             last_download_log: String::new(),
             saver_pending: false,
             saver_pending_since: Instant::now(),
@@ -1027,7 +837,6 @@ impl Host {
             if let Some(video) = &mut surface.video {
                 video.pause();
             }
-            surface.throttle.hold();
             surface.pace = Some(Pace::Still);
         }
     }
@@ -1040,7 +849,6 @@ impl Host {
                 if let Some(video) = &mut surface.video {
                     video.play();
                 }
-                surface.throttle.play();
                 surface.pace = Some(Pace::Play);
             }
         }
@@ -1058,7 +866,6 @@ impl Host {
                 if let Some(video) = &mut surface.video {
                     video.play();
                 }
-                surface.throttle.play();
                 surface.pace = Some(Pace::Play);
             } else if surface.kind == SurfaceKind::Still {
                 surface.show_saver_still();
@@ -1191,11 +998,8 @@ impl Host {
         debug(log, &format!("CONTENT music={}", self.music));
     }
 
-    /// Applies the eased pace of every surface: full speed, still, or a
-    /// single-frame advance.
-    fn throttle_tick(&mut self, log_file: &mut Option<std::fs::File>) {
-        let now = Instant::now();
-        self.last_tick = now;
+    /// Keeps the shared surface in sync with media ownership and saver visibility.
+    fn presentation_tick(&mut self, log_file: &mut Option<std::fs::File>) {
         // A child that died without saying goodbye must not leave the surface
         // owned by a window that no longer exists.
         for surface in &self.surfaces {
@@ -1215,10 +1019,7 @@ impl Host {
                 for surface in &mut self.surfaces {
                     surface.reveal_saver();
                     if surface.saver_shown {
-                        // appsink can accept a STEP and then stall forever
-                        // after the ramp. Start continuous playback directly.
                         if let Some(video) = &mut surface.video { video.play(); }
-                        surface.throttle.play();
                         surface.pace = Some(Pace::Play);
                     }
                 }
@@ -1248,93 +1049,13 @@ impl Host {
                 );
             }
         }
-        let content = self.content_active();
-        for surface in &mut self.surfaces {
-            if let Some(video) = &surface.video {
-                let fps = video.slot_fps(0);
-                if fps > 1.0 {
-                    surface.fps = fps;
-                }
-            }
-            // Content owns the picture: the decoder stays on the held frame,
-            // whatever the core's pace asks for.
-            if content {
+        if self.content_active() {
+            for surface in &mut self.surfaces {
                 if surface.pace != Some(Pace::Still) {
                     if let Some(video) = &mut surface.video {
                         video.pause();
                     }
                     surface.pace = Some(Pace::Still);
-                }
-                continue;
-            }
-            let pace = surface.throttle.step(now, surface.fps);
-            let Some(video) = &mut surface.video else {
-                continue;
-            };
-            match pace {
-                Pace::Play => {
-                    if surface.pace != Some(Pace::Play) {
-                        video.play();
-                        surface.pace = Some(Pace::Play);
-                    }
-                }
-                Pace::Still => {
-                    if surface.pace != Some(Pace::Still) {
-                        video.pause();
-                        surface.pace = Some(Pace::Still);
-                    }
-                }
-                Pace::Duty(play) => {
-                    let target = if play { Pace::Play } else { Pace::Still };
-                    if surface.pace != Some(target) {
-                        if play {
-                            video.play();
-                        } else {
-                            video.pause();
-                        }
-                        surface.pace = Some(target);
-                    }
-                }
-                Pace::Advance => {
-                    if surface.pace != Some(Pace::Still) {
-                        video.pause();
-                        surface.pace = Some(Pace::Still);
-                    }
-                    let rate = surface.throttle.rate();
-                    let started = surface.step_probe.map(|(at, _)| at);
-                    let before = surface.step_probe.map(|(_, ms)| ms).unwrap_or(0.0);
-                    let stepped = video.step(1);
-                    let media_ms = video.frame_ms();
-                    if !stepped {
-                        surface.throttle.set_step_ok(false);
-                        surface.step_probe = None;
-                        debug(log_file, "STEP refused by the sink; using the duty-cycle fallback");
-                    } else {
-                        // A pipeline that has not reported a position yet says
-                        // nothing about the sink's ability to present frames, so
-                        // such a step is never used to judge it.
-                        if media_ms > 0.0 && surface.step_probe.is_none() {
-                            surface.step_probe = Some((Instant::now(), media_ms));
-                        } else if started.is_some_and(|at| at.elapsed() > Duration::from_millis(1_500))
-                            && media_ms > 0.0
-                            && media_ms <= before + 5.0
-                        {
-                            // The sink accepted the events but no picture ever
-                            // appeared: the same freeze the fallback exists for.
-                            surface.throttle.set_step_ok(false);
-                            surface.step_probe = None;
-                            debug(
-                                log_file,
-                                &format!(
-                                    "STEP moved nothing (from {before:.1} ms at {media_ms:.1} ms); using the duty-cycle fallback"
-                                ),
-                            );
-                        }
-                        debug(
-                            log_file,
-                            &format!("STEP rate={rate:.2} ms={media_ms:.1}"),
-                        );
-                    }
                 }
             }
         }
@@ -1371,7 +1092,6 @@ impl Host {
         }
         let mut prepared: Option<i32> = Some(0);
         for surface in &mut self.surfaces {
-            surface.step_probe = None;
             if surface.kind == SurfaceKind::Still && surface.still_pair.is_some() {
                 // A still has no frames to wait for: its saver picture is
                 // painted before the window appears.
@@ -1386,8 +1106,6 @@ impl Host {
                     video.pause();
                     surface.pace = Some(Pace::Still);
                 }
-                surface.throttle.hold();
-                surface.throttle.prime();
                 match surface.prepare_saver() {
                     Ok(()) => {
                         if let Some(count) = prepared.as_mut() {
@@ -1414,9 +1132,7 @@ impl Host {
         self.saver_pending_since = Instant::now();
     }
 
-    /// Takes the saver surface down on the first input. The desktop and the
-    /// pointer are back on this message; the wallpaper keeps its frame and only
-    /// the pace settles.
+    /// Hides the saver and holds the desktop at the current frame.
     fn end_saver(&mut self, log: &mut Option<std::fs::File>) {
         let mut reached = 0.0;
         let content = self.content_active();
@@ -1431,12 +1147,10 @@ impl Host {
             if let Some(at) = surface.conceal_saver() {
                 reached = at;
             }
-            // The desktop already holds the same frame the saver stopped on;
-            // the picture eases to its stop there, so revealing it shows no
-            // jump and needs no repaint.
-            surface.pace = Some(Pace::Play);
-            surface.throttle.ease_to(0.0);
-            surface.throttle.prime();
+            if let Some(video) = &mut surface.video {
+                video.pause();
+            }
+            surface.pace = Some(Pace::Still);
         }
         self.saver_pending = false;
         self.place_all();
@@ -1589,7 +1303,6 @@ impl Host {
                             if let Some(video) = &mut surface.video {
                                 video.play();
                             }
-                            surface.throttle.resume();
                             surface.pace = Some(Pace::Play);
                         }
                     }
@@ -1599,7 +1312,6 @@ impl Host {
                         if let Some(video) = &mut surface.video {
                             video.pause();
                         }
-                        surface.throttle.hold();
                         surface.pace = Some(Pace::Still);
                         surface.play = false;
                     }
@@ -2151,7 +1863,7 @@ fn run(
             host.apply(commands, &mut log_file);
         }
 
-        host.throttle_tick(&mut log_file);
+        host.presentation_tick(&mut log_file);
 
         let dt = last.elapsed().as_secs_f64() * 1000.0;
         last = Instant::now();

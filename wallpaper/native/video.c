@@ -763,9 +763,11 @@ Video *video_new(HWND desktop, HWND saver, int width, int height, char *error,
   /* One sample at a time, pulled by the caller: the sink's queue never holds
    * more than the frame being presented, so a decoder cannot run ahead to the
    * end of the clip. `sync` paces frames on the pipeline clock, which is what
-   * keeps the clip at its own speed. */
+   * keeps the clip at its own speed. Drop late pictures instead of rushing
+   * through a backlog after compositing or the display missed a deadline. */
   g_object_set(v->sink, "sync", TRUE, "max-buffers", 2, "drop", FALSE,
-               "emit-signals", TRUE, "enable-last-sample", FALSE, NULL);
+               "emit-signals", TRUE, "enable-last-sample", FALSE,
+               "max-lateness", (gint64)(50 * GST_MSECOND), NULL);
   GstCaps *output = gst_caps_new_simple(
       "video/x-raw", "format", G_TYPE_STRING, "BGRA", "width", G_TYPE_INT,
       width, "height", G_TYPE_INT, height, NULL);
@@ -862,6 +864,8 @@ static void reap_run(Reap *job) {
    * Setting state first makes the teardown silent. This is also the call that
    * can wait for a stuck source, which is why it runs here and not on the
    * window's thread. */
+  if (job->source) gst_element_set_locked_state(job->source, TRUE);
+  if (job->queue) gst_element_set_locked_state(job->queue, TRUE);
   if (job->source) gst_element_set_state(job->source, GST_STATE_NULL);
   if (job->queue) gst_element_set_state(job->queue, GST_STATE_NULL);
   if (job->queue && job->mixpad) {
@@ -890,15 +894,21 @@ static void reap_run(Reap *job) {
   /* gst_bin_add sank the floating reference; gst_bin_remove drops it. An
    * extra unref here would be a double free. */
   if (job->source) {
-    GstObject *parent = GST_OBJECT_PARENT(job->source);
-    if (parent) gst_bin_remove(GST_BIN(parent), job->source);
+    GstObject *parent = gst_object_get_parent(GST_OBJECT(job->source));
+    if (parent) {
+      gst_bin_remove(GST_BIN(parent), job->source);
+      gst_object_unref(parent);
+    }
     /* The reference taken when the job was queued: gst_bin_remove dropped the
      * bin's, and this one keeps the element alive if the bin went first. */
     gst_object_unref(job->source);
   }
   if (job->queue) {
-    GstObject *parent = GST_OBJECT_PARENT(job->queue);
-    if (parent) gst_bin_remove(GST_BIN(parent), job->queue);
+    GstObject *parent = gst_object_get_parent(GST_OBJECT(job->queue));
+    if (parent) {
+      gst_bin_remove(GST_BIN(parent), job->queue);
+      gst_object_unref(parent);
+    }
     gst_object_unref(job->queue);
   }
   g_free(job);
@@ -936,7 +946,10 @@ static void reap_push(Reap *job) {
   g_mutex_lock(&reap_lock);
   reap_pending++;
   g_mutex_unlock(&reap_lock);
-  if (!g_thread_try_new("clip close", reap_main, job, NULL)) {
+  GThread *thread = g_thread_try_new("clip close", reap_main, job, NULL);
+  if (thread) {
+    g_thread_unref(thread);
+  } else {
     /* No thread: leave the elements where they are instead of running their
      * teardown on the window's thread. */
     reap_drop(job);
@@ -998,6 +1011,7 @@ static void release_slot(Slot *slot) {
   slot->frames = 0;
   slot->eos = 0;
   g_mutex_unlock(&slot->lock);
+  if (job) reap_push(job);
 }
 
 int video_open(Video *v, int slot, const char *path, int align,
@@ -1102,15 +1116,15 @@ int video_open(Video *v, int slot, const char *path, int align,
    * is only for a slot that joins a running pipeline; the first clip must
    * not get one or it waits for a clock that is already far ahead. */
   if (align) {
-    GstClock *clock = gst_pipeline_get_clock(GST_PIPELINE(v->pipeline));
-    if (clock) {
-      GstClockTime now = gst_clock_get_time(clock);
-      GstClockTime base = gst_element_get_base_time(v->pipeline);
-      if (now != GST_CLOCK_TIME_NONE && base != GST_CLOCK_TIME_NONE &&
-          now > base)
-        gst_pad_set_offset(qsrc, (gint64)(now - base));
-      gst_object_unref(clock);
-    }
+    GstState state = GST_STATE_NULL;
+    gst_element_get_state(v->pipeline, &state, NULL, 0);
+    /* While paused, the base time is still the previous PLAYING run's
+     * anchor; using wall time there includes time spent on a still. */
+    GstClockTime running = state == GST_STATE_PLAYING
+        ? gst_element_get_current_running_time(v->pipeline)
+        : gst_element_get_start_time(v->pipeline);
+    if (GST_CLOCK_TIME_IS_VALID(running) && running > 0)
+      gst_pad_set_offset(qsrc, (gint64)running);
   }
 
   gst_element_sync_state_with_parent(s->queue);

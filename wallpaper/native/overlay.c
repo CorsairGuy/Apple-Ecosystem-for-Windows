@@ -1619,7 +1619,7 @@ static void paint(Overlay *o) {
    * backdrop nobody samples, and no present. The frost of the whole frame ran
    * three times per tick and was thrown away every tick. */
   int music_screen = o->context == OVERLAY_MUSIC;
-  int card = o->settings.music && o->music.title[0] && !o->music_hidden;
+  int card = o->context != OVERLAY_SAVER && o->settings.music && o->music.title[0] && !o->music_hidden;
   int date_text = o->context == OVERLAY_SAVER && !o->gpu_clock && o->settings.date;
   int layer_used = music_screen || card || date_text || !o->gpu_clock;
   /* Each glass recipe is frosted for one consumer: the digits, the player's
@@ -1862,7 +1862,7 @@ static int context_enabled(const Overlay *o) {
 static unsigned long long paint_key(Overlay *o) {
   SYSTEMTIME st;
   GetLocalTime(&st);
-  int card = o->settings.music && o->music.title[0] && !o->music_hidden;
+  int card = o->context != OVERLAY_SAVER && o->settings.music && o->music.title[0] && !o->music_hidden;
   unsigned long long key = (unsigned long long)st.wHour * 131 +
                            (unsigned long long)st.wMinute * 4099 +
                            (unsigned long long)st.wDay * 131071;
@@ -2236,7 +2236,7 @@ int overlay_saver_frame_wanted(HWND saver) {
       /* The now-playing card still shades on the CPU. The digits do not when
        * the video thread has them: that is what took a picture copy out of the
        * per-frame path. */
-      int card = o->settings.music && o->music.title[0] && !o->music_hidden;
+      int card = o->context != OVERLAY_SAVER && o->settings.music && o->music.title[0] && !o->music_hidden;
       wanted = card || ((o->settings.clock || o->settings.date) && !o->gpu_clock);
     }
   }
